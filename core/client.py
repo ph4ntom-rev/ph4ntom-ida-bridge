@@ -380,13 +380,24 @@ class BridgeClient:
                 return False
         try:
             os.kill(pid_int, 0)
-            return True
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
         except OSError:
             return False
+        stat_path = Path(f"/proc/{pid_int}/stat")
+        if stat_path.exists():
+            try:
+                stat_txt = stat_path.read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen != -1:
+                    fields = stat_txt[rparen + 1:].split()
+                    if fields and fields[0] in ("Z", "X", "x"):
+                        return False
+            except OSError:
+                return False
+        return True
 
     @staticmethod
     def _validated_registry_token_path(raw_path: Any) -> Optional[str]:

@@ -78,7 +78,10 @@ def test_main_dispatches_decompile(capsys):
 
 
 def test_mcp_config_codex_single_quoted_inline_and_preserved_servers(tmp_path):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
     from core import mcp_config
 
     # 1. Single-quoted table header [mcp_servers.'ida-bridge']

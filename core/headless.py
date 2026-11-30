@@ -618,6 +618,50 @@ def open_session(binary_path: str, mode: str = "prefer_headless", auto_wait_anal
     return result
 
 
+def _posix_descendant_pids(root_pid: int) -> List[int]:
+    children_map: Dict[int, List[int]] = {}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            name = entry.name
+            if not (name.isascii() and name.isdigit()):
+                continue
+            try:
+                stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_txt.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat_txt[rparen + 1:].split()
+                if len(fields) >= 2:
+                    ppid = int(fields[1])
+                    children_map.setdefault(ppid, []).append(int(name))
+            except (OSError, ValueError):
+                continue
+    else:
+        try:
+            cp = subprocess.run(  # nosec B603
+                ["ps", "-eo", "pid=,ppid="],
+                capture_output=True, text=True, timeout=3, stdin=subprocess.DEVNULL,
+            )
+            for line in cp.stdout.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children_map.setdefault(int(parts[1]), []).append(int(parts[0]))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    descendants: List[int] = []
+    stack = list(children_map.get(root_pid, ()))
+    seen = {root_pid}
+    while stack:
+        cur = stack.pop()
+        if cur in seen or cur <= 0:
+            continue
+        seen.add(cur)
+        descendants.append(cur)
+        stack.extend(children_map.get(cur, ()))
+    return descendants
+
+
 def _terminate_pid(pid: int) -> None:
     try:
         target = int(pid)
@@ -625,6 +669,7 @@ def _terminate_pid(pid: int) -> None:
         return
     if target <= 0 or target == os.getpid():
         return
+    targets = [target]
     if os.name == "nt":
         try:
             subprocess.run(  # nosec B603 - fixed argument list
@@ -637,18 +682,27 @@ def _terminate_pid(pid: int) -> None:
             except OSError:
                 pass
     else:
-        try:
-            os.kill(target, signal.SIGTERM)
-        except OSError:
-            return
+        targets.extend(_posix_descendant_pids(target))
+        for p in targets:
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
     deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline and BridgeClient._is_pid_alive(target):
+    while time.monotonic() < deadline and any(BridgeClient._is_pid_alive(p) for p in targets):
         time.sleep(0.05)
-    if os.name != "nt" and BridgeClient._is_pid_alive(target):
-        try:
-            os.kill(target, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except OSError:
-            pass
+    if os.name != "nt":
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        still_alive = [p for p in targets if BridgeClient._is_pid_alive(p)]
+        if still_alive:
+            for p in still_alive:
+                try:
+                    os.kill(p, sigkill)
+                except OSError:
+                    pass
+            kill_deadline = time.monotonic() + 1.0
+            while time.monotonic() < kill_deadline and any(BridgeClient._is_pid_alive(p) for p in still_alive):
+                time.sleep(0.05)
 
 
 def close_session(target: Any, save: bool = True, timeout: Optional[float] = None,

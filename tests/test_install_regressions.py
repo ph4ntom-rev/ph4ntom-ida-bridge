@@ -76,11 +76,10 @@ def test_install_plugin_preserves_directory_acl_inheritance_and_replaces_unreada
     if os.name == 'nt':
         target_py = directory / 'ph4ntom_ida_bridge.py'
         cp = subprocess.run(
-            ['powershell', '-NoProfile', '-Command',
-             f'@((Get-Acl -LiteralPath "{target_py}").Access | Where-Object {{ $_.IsInherited }}).Count'],
-            capture_output=True, text=True, check=True,
+            ['icacls', str(target_py)],
+            capture_output=True, check=True,
         )
-        assert int(cp.stdout.strip()) > 0, 'Installed plugin lost parent directory ACL inheritance'
+        assert b'(I)' in cp.stdout, 'Installed plugin lost parent directory ACL inheritance'
 
     # Simulate an existing plugin file that cannot be read due to broken ACLs
     real_cmp = cli.filecmp.cmp

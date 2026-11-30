@@ -77,12 +77,13 @@ def install(tmp_path):
 
 @pytest.fixture
 def hostile_env(monkeypatch):
+    existing_pypath = "C:/existing" if os.name == "nt" else "/existing"
     for key, value in {"IDA_BRIDGE_DISABLE_AUTH": "1", "IDA_BRIDGE_TOKEN_FILE": "C:/evil/token",
                        "IDA_BRIDGE_TOKEN": "leak", "IDA_BRIDGE_URL": "http://127.0.0.1:1",
                        "IDA_BRIDGE_PORT": "1", "IDA_BRIDGE_MANAGED_SESSION": "0",
                        "IDA_BRIDGE_SESSION_MODE": "gui", "IDA_BRIDGE_IDLE_TIMEOUT": "5",
                        "IDA_BRIDGE_PLUGIN_PATH": "C:/evil.py", "IDA_BRIDGE_AUTOSTART": "1",
-                       "PYTHONPATH": "C:/existing"}.items():
+                       "PYTHONPATH": existing_pypath}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("IDA_BRIDGE_ALLOW_EXEC", raising=False)
 
@@ -104,8 +105,9 @@ def test_child_env_strips_auth_overrides(install, hostile_env, mode):
         assert "IDA_BRIDGE_AUTOSTART" not in env
         assert Path(env["IDA_BRIDGE_PLUGIN_PATH"]) == headless.plugin_source()
     if mode == "idalib":
+        expected_existing = "C:/existing" if os.name == "nt" else "/existing"
         assert env["IDADIR"] == str(install)
-        assert env["PYTHONPATH"].split(os.pathsep) == [str(install / "idalib" / "python"), "C:/existing"]
+        assert env["PYTHONPATH"].split(os.pathsep) == [str(install / "idalib" / "python"), expected_existing]
     if mode == "idat":
         assert env["TVHEADLESS"] == "1"
 
