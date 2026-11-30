@@ -70,6 +70,12 @@ def test_install_plugin_preserves_directory_acl_inheritance_and_replaces_unreada
     executable.touch()
     directory = tmp_path / 'plugins'
     directory.mkdir()
+    if os.name == 'nt':
+        # Ensure parent directory has an inheritable ACE even under Python 3.12+ 0o700 pytest tmp_path
+        subprocess.run(
+            ['icacls', str(directory), '/grant', '*S-1-5-18:(OI)(CI)(F)'],
+            capture_output=True, check=True,
+        )
     result = cli.install_plugin(str(executable), force=False)
     assert result['success'] is True
 
