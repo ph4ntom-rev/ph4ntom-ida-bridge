@@ -60,3 +60,49 @@ def test_wait_honors_short_deadline():
     assert cli._wait_for_bridge(client, 0.05)['success'] is False
     assert time.monotonic() - started < 0.3
     assert client.ping.call_args.kwargs['timeout'] <= 0.05
+
+
+def test_install_plugin_preserves_directory_acl_inheritance_and_replaces_unreadable_target(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    executable = tmp_path / 'ida.exe'
+    executable.touch()
+    directory = tmp_path / 'plugins'
+    directory.mkdir()
+    result = cli.install_plugin(str(executable), force=False)
+    assert result['success'] is True
+
+    if os.name == 'nt':
+        target_py = directory / 'ph4ntom_ida_bridge.py'
+        cp = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             f'@((Get-Acl -LiteralPath "{target_py}").Access | Where-Object {{ $_.IsInherited }}).Count'],
+            capture_output=True, text=True, check=True,
+        )
+        assert int(cp.stdout.strip()) > 0, 'Installed plugin lost parent directory ACL inheritance'
+
+    # Simulate an existing plugin file that cannot be read due to broken ACLs
+    real_cmp = cli.filecmp.cmp
+    real_copy2 = cli.shutil.copy2
+    locked = directory / 'ph4ntom_ida_bridge.py'
+
+    def deny_locked_cmp(a, b, shallow=True):
+        if Path(b) == locked:
+            raise PermissionError('Access is denied')
+        return real_cmp(a, b, shallow=shallow)
+
+    def deny_locked_backup_read(src, dst, *args, **kwargs):
+        if Path(src) == locked:
+            raise PermissionError('Access is denied')
+        return real_copy2(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(cli.filecmp, 'cmp', deny_locked_cmp)
+    monkeypatch.setattr(cli.shutil, 'copy2', deny_locked_backup_read)
+
+    no_force = cli.install_plugin(str(executable), force=False)
+    assert no_force['success'] is False and '--force' in no_force.get('hint', '')
+
+    forced = cli.install_plugin(str(executable), force=True)
+    assert forced['success'] is True
+

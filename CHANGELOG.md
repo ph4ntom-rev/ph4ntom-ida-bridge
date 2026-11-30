@@ -118,6 +118,33 @@ unchanged; the additions below are opt-in.
   strings.
 - `mcp-config` backups keep the original file mode; Codex TOML edits require
   `tomllib` (3.11+) or `tomli`.
+
+### Post-release IDA 9.5 runtime & security hardening
+- `execute_batch` creates a single batch-level `ida_undo` point (`ph4ntom.batch`)
+  instead of per-item undo points and unwinds it on `rollback` failure so a
+  subsequent Undo never resurrects compensated mutations.
+- `load_type_library` (`POST /api/type-library/load`) restricts bare names to
+  built-in TIL identifiers, gates external `.til` paths on
+  `IDA_BRIDGE_ALLOWED_IMPORT_ROOTS`, passes `ADDTIL_SILENT`, and treats
+  `ADDTIL_ABORTED` (`3`) as failure.
+- `create_struct`, `create_type` and `import_c_header` pass `PT_SIL` and delete
+  newly allocated orphan local-type ordinals when `idc.parse_decls` reports
+  syntax errors; `BADSIZE` (`2^64-1`) normalizes to `null` across type queries;
+  `add_struct_member(..., offset=-1)` places the first member at offset `0` on
+  1-byte empty C/C++ UDTs.
+- `search_bytes` splits contiguous hex tokens into byte pairs instead of
+  word-endian literals; `list_classes` preserves regex filters while anchoring
+  and escaping wildcard globs; `create_segment` and `set_segment_attrs` reject
+  overlapping ranges, duplicate segment names and whitespace/control characters,
+  with `SEGMOD_SILENT` on `delete_segment`.
+- NTFS path validation expands Win32 8.3 short aliases, rejects trailing
+  dots/spaces, DOS reserved device names and UNC network paths before OS path
+  calls, checks ancestor symlinks/junctions across `mcp-config` and
+  `install-plugin`/`install-skill`, and validates remote `dbg_load_debugger`
+  backend identifiers.
+- Unit and regression suite expanded to `361` tests (`tests/test_audit_hardening.py`);
+  `tests/fixtures/batch_fixture.c` avoids MinGW-w64 `__data_start__` symbol
+  aliasing on PE64.
 - Session filename matching for `close_headless_session` must be unambiguous;
   session logs get a random suffix and are pruned after 7 days.
 

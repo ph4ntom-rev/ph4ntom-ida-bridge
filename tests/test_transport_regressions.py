@@ -252,3 +252,75 @@ def test_patch_readback_detects_failed_mutation(bridge, monkeypatch):
     monkeypatch.setattr(plugin.ida_bytes, 'get_bytes', lambda ea, size: b'\x00', raising=False)
     monkeypatch.setattr(plugin.ida_bytes, 'patch_bytes', lambda ea, data: None, raising=False)
     assert plugin.patch_bytes_at(0x1000, '90')['success'] is False
+
+
+def test_private_file_and_dir_assign_token_user_owner_on_windows(bridge, tmp_path):
+    if os.name != 'nt':
+        return
+    import ctypes
+    from ctypes import wintypes
+    from core import secure_fs
+
+    plugin = bridge[0]
+    p_file = tmp_path / 'plugin_priv.txt'
+    s_file = tmp_path / 'core_priv.txt'
+    s_dir = tmp_path / 'priv_dir'
+    plugin._create_private_file(str(p_file), b'1')
+    secure_fs.create_private_file(s_file, b'2')
+    secure_fs.ensure_private_dir(s_dir)
+
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    )
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR))
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = (ctypes.c_void_p,)
+
+    tok = wintypes.HANDLE()
+    assert advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(tok))
+    needed = wintypes.DWORD()
+    advapi.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))
+    buf = ctypes.create_string_buffer(needed.value)
+    assert advapi.GetTokenInformation(tok, 1, buf, needed.value, ctypes.byref(needed))
+    sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+    expected_sid = wintypes.LPWSTR()
+    assert advapi.ConvertSidToStringSidW(sid_ptr, ctypes.byref(expected_sid))
+    user_sid = expected_sid.value
+    kernel.LocalFree(expected_sid)
+    kernel.CloseHandle(tok)
+
+    get_security = advapi.GetNamedSecurityInfoW
+    get_security.argtypes = (
+        wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    )
+    convert_sd = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
+    convert_sd.argtypes = (
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR), ctypes.c_void_p
+    )
+
+    for target in (p_file, s_file, s_dir):
+        owner_sid_ptr = ctypes.c_void_p()
+        desc = ctypes.c_void_p()
+        # OWNER_SECURITY_INFORMATION (1) | DACL_SECURITY_INFORMATION (4) = 5
+        assert get_security(str(target), 1, 5, ctypes.byref(owner_sid_ptr), None, None, None, ctypes.byref(desc)) == 0
+        owner_str = wintypes.LPWSTR()
+        dacl_str = wintypes.LPWSTR()
+        try:
+            assert advapi.ConvertSidToStringSidW(owner_sid_ptr, ctypes.byref(owner_str))
+            assert owner_str.value == user_sid, f"{target} owner {owner_str.value} != TokenUser {user_sid}"
+            assert convert_sd(desc, 1, 4, ctypes.byref(dacl_str), None)
+            assert dacl_str.value in ("D:P(A;;FA;;;OW)", "D:PAI(A;;FA;;;OW)"), (
+                f"{target} DACL not protected owner-only: {dacl_str.value}"
+            )
+        finally:
+            kernel.LocalFree(owner_str)
+            kernel.LocalFree(dacl_str)
+            kernel.LocalFree(desc)
+

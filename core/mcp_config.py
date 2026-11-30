@@ -129,37 +129,86 @@ def _merge_json(path: Path, name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
 
 
 _TABLE_RE = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$")
+_KEY_ASSIGN_RE = re.compile(r'^\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\']*)\'|([A-Za-z0-9_-]+))\s*=')
+
+
+def _parse_toml_header_parts(raw_header: str):
+    """Split a dotted TOML header ('mcp_servers.\"ida-bridge\"' / \"mcp_servers.'ida-bridge'\") into key tuple."""
+    parts = []
+    i, n = 0, len(raw_header)
+    while i < n:
+        while i < n and raw_header[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = raw_header[i]
+        if ch in ('"', "'"):
+            quote_ch = ch
+            i += 1
+            buf = []
+            while i < n and raw_header[i] != quote_ch:
+                if quote_ch == '"' and raw_header[i] == "\\" and i + 1 < n:
+                    i += 1
+                buf.append(raw_header[i])
+                i += 1
+            if i < n and raw_header[i] == quote_ch:
+                i += 1
+            parts.append("".join(buf))
+        else:
+            start = i
+            while i < n and raw_header[i] not in (".", " ", "\t"):
+                i += 1
+            parts.append(raw_header[start:i])
+        while i < n and raw_header[i].isspace():
+            i += 1
+        if i < n and raw_header[i] == ".":
+            i += 1
+    return tuple(parts)
 
 
 def _merge_toml(path: Path, name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
     original = path.read_text(encoding="utf-8-sig") if path.exists() else ""
-    if original.strip():
-        _validate_toml(original, path)
+    parsed_orig = _parse_toml(original, path, input_stage=True) if original.strip() else {}
+    if "mcp_servers" in parsed_orig and not isinstance(parsed_orig["mcp_servers"], dict):
+        raise ValueError(f"'mcp_servers' in {path} is not a table; refusing to overwrite it")
     lines = original.splitlines()
-    own = {f"mcp_servers.{name}", f'mcp_servers."{name}"'}
-    kept, skipping, replaced = [], False, False
+    kept, skipping, in_mcp_root, replaced = [], False, False, False
     for line in lines:
         header = _TABLE_RE.match(line)
         if header:
-            table = header.group(1).strip()
+            parts = _parse_toml_header_parts(header.group(1).strip())
             # Replace only the server's own table; keep user sub-tables such as .env.
-            if table in own:
-                skipping, replaced = True, True
+            if parts == ("mcp_servers", name):
+                skipping, in_mcp_root, replaced = True, False, True
                 continue
             skipping = False
+            in_mcp_root = parts == ("mcp_servers",)
+            if in_mcp_root:
+                # Drop an empty [mcp_servers] header only if it has no other keys; keep for now.
+                kept.append(line)
+                continue
+        elif in_mcp_root and not skipping:
+            km = _KEY_ASSIGN_RE.match(line)
+            if km:
+                assigned_key = km.group(1) if km.group(1) is not None else (
+                    km.group(2) if km.group(2) is not None else km.group(3)
+                )
+                if assigned_key == name:
+                    replaced = True
+                    continue
         if not skipping:
             kept.append(line)
     while kept and not kept[-1].strip():
         kept.pop()
     text = "\n".join(kept)
     text = (text + "\n\n" if text else "") + render_toml_block(name, entry)
-    _validate_toml(text, path)
-    others = sorted({m.group(1).split(".", 1)[1].split(".")[0] for m in (_TABLE_RE.match(line) for line in kept)
-                     if m and m.group(1).startswith("mcp_servers.")})
+    parsed_after = _parse_toml(text, path, input_stage=False)
+    servers_after = parsed_after.get("mcp_servers") if isinstance(parsed_after, dict) else {}
+    others = sorted(k for k in (servers_after or {}) if k != name)
     return {"text": text, "replaced": replaced, "other_servers": others}
 
 
-def _validate_toml(text: str, path: Path) -> None:
+def _parse_toml(text: str, path: Path, *, input_stage: bool = True) -> Dict[str, Any]:
     try:
         import tomllib as toml_reader
     except ImportError:  # Python 3.10
@@ -169,11 +218,13 @@ def _validate_toml(text: str, path: Path) -> None:
             if text.strip():
                 raise ValueError(f"Cannot validate {path} on this Python (needs 3.11+ or the 'tomli' package); "
                                  "refusing to edit it. Paste the printed snippet manually instead.")
-            return
+            return {}
     try:
-        toml_reader.loads(text)
+        return toml_reader.loads(text)
     except toml_reader.TOMLDecodeError as exc:
-        raise ValueError(f"{path} is not valid TOML ({exc}); refusing to overwrite it") from exc
+        if input_stage:
+            raise ValueError(f"{path} is not valid TOML ({exc}); refusing to overwrite it") from exc
+        raise ValueError(f"Merged TOML configuration for {path} conflicted with existing structure ({exc})") from exc
 
 
 def configure(client: str, install: bool = False, config_path: Optional[str] = None,
@@ -183,10 +234,12 @@ def configure(client: str, install: bool = False, config_path: Optional[str] = N
         raise ValueError(f"Unknown client '{client}'. Choose one of: {', '.join(CLIENTS)}")
     if not _NAME_RE.match(name or ""):
         raise ValueError("Server name must match [A-Za-z0-9_-]{1,64}")
-    path = Path(config_path).expanduser() if config_path else default_config_path(client)
-    is_junction = getattr(os.path, "isjunction", lambda _p: False)
-    if path.is_symlink() or is_junction(str(path)):
-        raise ValueError(f"Refusing to write through a symlink/junction: {path}")
+    from core.secure_fs import validate_user_file_path
+
+    if config_path:
+        path = validate_user_file_path(config_path)
+    else:
+        path = validate_user_file_path(str(default_config_path(client)))
     entry = server_entry(python)
     result: Dict[str, Any] = {"success": True, "client": client, "config_path": str(path), "server_name": name,
                               "entry": entry, "snippet": render_snippet(client, name, entry), "installed": False}

@@ -470,3 +470,112 @@ def test_close_session_forces_unresponsive_managed_process(closer):
     no_force = headless.close_session("13380", save=False, timeout=1, force=False)
     assert no_force["success"] is False and "still running" in no_force["error"]
     assert terminated == [777001]  # no second termination without force=True
+
+
+def test_installed_plugin_rejects_pre_v7_plugin_and_omits_autostart_for_script_fallback(tmp_path, binary, monkeypatch):
+    install = tmp_path / "IDA"
+    plugins_dir = install / "plugins"
+    plugins_dir.mkdir(parents=True)
+    monkeypatch.setenv("IDAUSR", str(tmp_path / "empty_idausr"))
+
+    legacy = plugins_dir / "ph4ntom_ida_bridge.py"
+    legacy.write_text('BRIDGE_VERSION = "6.4.0"\n', encoding="utf-8")
+    assert headless.installed_plugin(install) is None
+
+    components = {"install_dir": str(install), "gui": str(install / "ida.exe"), "idat": None, "idalib": None}
+    cmd, notes = headless._build_command("gui", binary, 13377, install, components)
+    assert notes == {"plugin": "script"}
+    env_script = headless._child_env("gui", 13377, 0, install, script_plugin=True)
+    assert "IDA_BRIDGE_AUTOSTART" not in env_script
+
+    legacy.write_text(headless.plugin_source().read_text(encoding="utf-8"), encoding="utf-8")
+    assert headless.installed_plugin(install) == legacy.resolve()
+    env_installed = headless._child_env("gui", 13377, 0, install, script_plugin=False)
+    assert env_installed["IDA_BRIDGE_AUTOSTART"] == "1"
+
+
+def test_terminate_pid_waits_until_spawned_process_exits():
+    import sys as _sys
+    code = (
+        "import subprocess, sys, time; "
+        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        "print(c.pid, flush=True); "
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen([_sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    child_pid = int(proc.stdout.readline().strip())
+    try:
+        headless._terminate_pid(proc.pid)
+        assert not BridgeClient._is_pid_alive(proc.pid)
+        assert not BridgeClient._is_pid_alive(child_pid)
+    finally:
+        for pid in (child_pid, proc.pid):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_session_worker_signal_exit_never_saves_when_read_only(monkeypatch):
+    import signal as _signal
+    import threading as _threading
+    import types as _types
+    from core import session_worker
+
+    fake_plugin = _types.SimpleNamespace(
+        READ_ONLY=True,
+        _MAIN_THREAD_EXECUTOR=None,
+        _SESSION_EXIT_HOOK=None,
+        start_server=lambda port=None: None,
+        stop_server=lambda: None,
+    )
+    captured_handlers = {}
+    monkeypatch.setattr(session_worker, "_load_plugin", lambda path: fake_plugin)
+    monkeypatch.setattr(session_worker.signal, "signal", lambda sig, fn: captured_handlers.setdefault(sig, fn))
+
+    def trigger_sigterm():
+        while not captured_handlers:
+            _threading.Event().wait(0.01)
+        next(iter(captured_handlers.values()))(_signal.SIGTERM, None)
+
+    t = _threading.Thread(target=trigger_sigterm, daemon=True)
+    t.start()
+    save_flag = session_worker.serve("dummy_plugin.py", 13370, "idalib")
+    t.join(2)
+    assert save_flag is False
+
+
+def test_round2_gui_open_session_waits_for_cache_generation_to_settle(launch, binary, monkeypatch):
+    gens = iter([844, 1094, 1207, 1207, 1207])
+    done_flags = iter([False, True, True, True, True])
+    seen_generations = []
+
+    orig_get = launch["bridge"].get
+
+    def gui_get(path, **params):
+        if path == "/api/cache":
+            g = next(gens, 1207)
+            seen_generations.append(g)
+            return {"generation": g}
+        return orig_get(path, **params)
+
+    def gui_info():
+        return {"filename": "target.exe", "processor": "metapc", "bitness": 64,
+                "func_count": 79, "analysis_done": next(done_flags, True)}
+
+    launch["bridge"].get = gui_get
+    launch["bridge"].info = gui_info
+    components = {"install_dir": "C:/IDA", "gui": "C:/IDA/ida.exe", "idat": None, "idalib": None}
+    monkeypatch.setattr(headless, "ida_components", lambda install: components)
+    monkeypatch.setattr(headless, "installed_plugin", lambda install: Path("C:/IDA/plugins/ph4ntom_ida_bridge.py"))
+
+    res = headless.open_session(str(binary), mode="gui", auto_wait_analysis=True)
+    assert res["success"] is True and res["mode"] == "gui"
+    assert seen_generations[-2:] == [1207, 1207]
+    assert res["database"]["analysis_done"] is True
+
+
+

@@ -204,8 +204,8 @@ def test_patch_asm_nop_pad_writes_verifies_and_reanalyzes(plugin, code):
     assert "warning" not in result
     assert bytes(code.mem[:5]) == bytes.fromhex("31c0909090") and bytes(code.mem[5:]) == ORIGINAL[5:]
     assert code.undo_points == ["ph4ntom.patch_asm"]
-    # DELIT_NOTRUNC | DELIT_KEEPFUNC keeps the owning function while instructions are re-created.
-    assert code.deleted == [(0x1000, 0x24, 5)] and code.planned == [(0x1000, 0x1005)]
+    # DELIT_NOTRUNC keeps the owning function while allowing instructions at func.start_ea to be re-created.
+    assert code.deleted == [(0x1000, 0x4, 5)] and code.planned == [(0x1000, 0x1005)]
     assert result["function_preserved"] is True and code.reanalyzed == [0x1000] and code.added == []
     assert "new_disasm" in result
     assert plugin.get_cache_stats()["generation"] > generation
@@ -301,9 +301,9 @@ def test_batch_patch_ops_roll_back_on_later_failure(plugin, code):
     assert result["rollback_complete"] is True and result["state"] == "restored_values"
     assert [entry["op"] for entry in result["completed_before_error"]] == ["patch-bytes", "patch-asm"]
     assert bytes(code.mem) == ORIGINAL
-    assert code.undo_points == ["ph4ntom.patch_bytes", "ph4ntom.patch_asm"]
-    # patch-asm over code is re-decoded on apply and again after the rollback restores the bytes.
-    assert [entry[0] for entry in code.deleted] == [0x1008, 0x1008]
+    assert code.undo_points == ["ph4ntom.batch"]
+    # Both patch-bytes and patch-asm over code re-decode on apply and again after rollback restores bytes.
+    assert [entry[0] for entry in code.deleted] == [0x1006, 0x1008, 0x1008, 0x1006]
 
 
 def test_batch_patch_readback_failure_rolls_back_earlier_patch(plugin, code):
@@ -1034,3 +1034,1171 @@ def test_managed_session_environment_parsing(monkeypatch, tmp_path):
     monkeypatch.setenv("IDA_BRIDGE_IDLE_TIMEOUT", "60")
     plugin = _load_v7(monkeypatch, tmp_path / "third")
     assert plugin.MANAGED_SESSION is False and plugin.SESSION_MODE is None and plugin.IDLE_TIMEOUT_SEC == 0
+
+
+def test_managed_session_survives_idapython_double_plugin_import(monkeypatch, tmp_path):
+    import importlib.util
+    import os
+    import uuid
+    from tests.test_plugin_runtime import PLUGIN_PATH
+
+    monkeypatch.delattr(sys, "_ph4ntom_managed_process_env", raising=False)
+    _load_v7(monkeypatch, tmp_path / "prime")
+
+    # 1. GUI two-pass load (__plugins__* -> __plugins__*)
+    mod_name = "__plugins__ph4ntom_double_" + uuid.uuid4().hex
+    monkeypatch.setenv("IDA_BRIDGE_MANAGED_SESSION", "1")
+    monkeypatch.setenv("IDA_BRIDGE_SESSION_MODE", "gui")
+    monkeypatch.setenv("IDA_BRIDGE_IDLE_TIMEOUT", "180")
+    monkeypatch.setenv("IDA_BRIDGE_SESSION_NONCE", "deadbeefcafe1234")
+    monkeypatch.setenv("IDA_BRIDGE_PLUGIN_PATH", str(PLUGIN_PATH))
+
+    spec1 = importlib.util.spec_from_file_location(mod_name, PLUGIN_PATH)
+    first = importlib.util.module_from_spec(spec1)
+    spec1.loader.exec_module(first)
+    assert "IDA_BRIDGE_MANAGED_SESSION" not in os.environ
+    assert "IDA_BRIDGE_SESSION_NONCE" not in os.environ
+    # Auto-loaded __plugins__ copy leaves IDA_BRIDGE_PLUGIN_PATH intact for idat session_worker.
+    assert os.environ.get("IDA_BRIDGE_PLUGIN_PATH") == str(PLUGIN_PATH)
+
+    spec2 = importlib.util.spec_from_file_location(mod_name, PLUGIN_PATH)
+    second = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(second)
+    assert second.MANAGED_SESSION is True
+    assert second.SESSION_MODE == "gui"
+    assert second.IDLE_TIMEOUT_SEC == 180
+    assert second.SESSION_NONCE == "deadbeefcafe1234"
+
+    # 2. idalib/idat cross-module load (__plugins__* -> ph4ntom_ida_bridge_session)
+    spec3 = importlib.util.spec_from_file_location("ph4ntom_ida_bridge_session", PLUGIN_PATH)
+    worker_mod = importlib.util.module_from_spec(spec3)
+    spec3.loader.exec_module(worker_mod)
+    assert worker_mod.MANAGED_SESSION is True
+    assert worker_mod.SESSION_NONCE == "deadbeefcafe1234"
+    assert "IDA_BRIDGE_PLUGIN_PATH" not in os.environ
+
+
+def test_early_post_auth_and_host_errors_drain_body_without_reset(served):
+    import socket as _socket
+
+    host, port = "127.0.0.1", served.server.server_port
+    body = b'{"pad":"' + (b"x" * 4096) + b'"}'
+    cases = [
+        (f"Host: {host}:{port}\r\n", b"401"),
+        (f"Host: {host}:{port}\r\nAuthorization: Bearer wrong\r\n", b"401"),
+        ("Host: evil.example:13370\r\n", b"403"),
+    ]
+    for extra_headers, expected_code in cases:
+        for _ in range(8):
+            raw_headers = (
+                f"POST /api/session/close HTTP/1.1\r\n"
+                f"{extra_headers}"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            with _socket.create_connection((host, port), timeout=5) as sock:
+                sock.sendall(raw_headers)
+                time.sleep(0.005)
+                try:
+                    sock.sendall(body)
+                except OSError:
+                    pass
+                chunks = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            resp = b"".join(chunks)
+            assert resp.startswith(b"HTTP/1.0 " + expected_code), resp[:120]
+
+
+def test_round1_malformed_types_and_overflows_return_400_not_500(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+    monkeypatch.setattr(p, "get_vtable", lambda ea, max_entries=256: {"entries": [{"index": 0, "name": "f0"}]})
+    monkeypatch.setattr(p, "HAS_HEXRAYS", True)
+    p.ida_hexrays.decompile = lambda ea: types.SimpleNamespace(
+        entry_ea=ea, lvars=[types.SimpleNamespace(name="o", location=1, defea=ea)]
+    )
+    p.ida_hexrays.lvar_saved_info_t = lambda: types.SimpleNamespace()
+    p.ida_hexrays.lvar_locator_t = lambda loc, defea: (loc, defea)
+    p.ida_typeinf.get_idati = lambda: "til"
+    p.ida_typeinf.tinfo_t = lambda *a: types.SimpleNamespace(
+        get_named_type=lambda til, n: True, is_struct=lambda: True, is_union=lambda: False
+    )
+
+    bad_requests = [
+        ("/api/function/0x1000/lvar-set-type", {"var": "o", "type": 123}),
+        ("/api/struct/add-member", {"struct": "v7_obj", "member": "d", "size": 4, "type": 123}),
+        ("/api/vtable/create-struct", {"ea": "0x1000", "name": 123}),
+        ("/api/dbg/breakpoint", {"ea": "0x1000", "action": 123}),
+        ("/api/dbg/thread-action", {"tid": 1, "action": 123}),
+        ("/api/decompiler/timeout", {"seconds": 10 ** 400}),
+        ("/api/set-color", {"ea": "0x1000", "color": -1}),
+        ("/api/add-bookmark", {"ea": "0x1000", "slot": 10 ** 30}),
+        ("/api/enum/add-member", {"enum": "E", "member": "M", "value": 10 ** 30}),
+        ("/api/segment/create", {"start": "0x2000", "end": "0x3000", "bitness": 10 ** 20}),
+        ("/api/dbg/exceptions", {"code": 10 ** 30}),
+        ("/api/decompile-batch", {"addresses": "140001480"}),
+    ]
+    for path, payload in bad_requests:
+        resp = served.post(path, payload)
+        assert resp.status_code == 400, f"{path} returned {resp.status_code}: {resp.text}"
+
+
+def test_search_instructions_last_chunk_deadline_and_no_duplicate_on_resume(plugin, monkeypatch):
+    seg = types.SimpleNamespace(start_ea=0x1000, end_ea=0x1006, perm=4, type=2)
+    plugin.ida_segment.SEGPERM_EXEC = 4
+    plugin.ida_segment.get_first_seg = lambda: seg
+    plugin.ida_segment.get_next_seg = lambda ea: None
+    plugin.ida_bytes.get_flags = lambda ea: 1
+    plugin.ida_bytes.is_head = lambda f: True
+    plugin.ida_bytes.is_code = lambda f: True
+    plugin.ida_bytes.get_item_size = lambda ea: 1
+    plugin.idc.next_head = lambda ea, hi: ea + 1 if ea + 1 < hi else plugin.ida_idaapi.BADADDR
+    plugin.ida_funcs.get_func = lambda ea: None
+    monkeypatch.setattr(plugin, "_insn_text_inner", lambda ea: "nop")
+    monkeypatch.setattr(plugin, "_format_module_rva_inner", lambda ea: hex(ea))
+
+    # Simulate clock ticking past deadline right after matching the second head (0x1001)
+    # inside a single chunk that already reached state["done"] == True (0x1000..0x1005).
+    calls = {"n": 0}
+
+    def fake_clock():
+        calls["n"] += 1
+        # Calls 1..9 are setup + _chunk() collecting all 6 heads; call 10 is after 0x1000,
+        # call 11 is right after matching (0x1000, 0x1001) -> triggers deadline mid-chunk!
+        return 0.0 if calls["n"] <= 10 else 10.0
+
+    monkeypatch.setattr(plugin._time, "monotonic", fake_clock)
+    page1 = plugin.search_instructions("nop; nop", time_budget=0.5)
+    assert page1["timed_out"] is True
+    assert page1["has_more"] is True
+    assert [m["ea"] for m in page1["matches"]] == ["0x1000"]
+    assert page1["resume_start_ea"] == "0x1001"
+
+    monkeypatch.setattr(plugin._time, "monotonic", time.monotonic)
+    page2 = plugin.search_instructions("nop; nop", start_ea=int(page1["resume_start_ea"], 16), time_budget=5.0)
+    combined = [m["ea"] for m in page1["matches"]] + [m["ea"] for m in page2["matches"]]
+    assert combined == ["0x1000", "0x1001", "0x1002", "0x1003", "0x1004"]
+
+
+def test_batch_query_64_ops_and_utf8_respect_max_response_bytes(plugin, monkeypatch):
+    import json as _json
+    monkeypatch.setattr(plugin, "get_pseudocode", lambda ea: {"pseudocode": "функция_" + ("я" * 160)})
+    res = plugin.batch_query([{"op": "decompile", "ea": "0x1000"}] * 64, max_response_bytes=4096)
+    actual_utf8_len = len(_json.dumps(res, ensure_ascii=False, default=str).encode("utf-8"))
+    assert res["response_bytes"] == actual_utf8_len
+    assert actual_utf8_len <= 4096 + 512
+
+
+def test_struct_field_xrefs_hexrays_ctree_memptr_fallback(plugin, typeinfo, monkeypatch):
+    plugin.idautils.XrefsTo = lambda tid, *args: iter([])
+    typeinfo.get_tid = lambda self: 0xFF009999
+    monkeypatch.setattr(plugin, "HAS_HEXRAYS", True)
+    monkeypatch.setattr(plugin, "_format_module_rva_inner", lambda ea: hex(ea))
+
+    hx = plugin.ida_hexrays
+    hx.CV_PARENTS = 1
+    hx.cot_memptr = 55
+    hx.cot_memref = 56
+    hx.cot_asg = 2
+
+    class BaseVisitor:
+        def __init__(self, flags=0):
+            self._parent = None
+
+        def parent_expr(self):
+            return self._parent
+
+        def apply_to(self, body, parent):
+            for expr, p in body:
+                self._parent = p
+                self.visit_expr(expr)
+
+    hx.ctree_visitor_t = BaseVisitor
+    pointed = types.SimpleNamespace(get_type_name=lambda: "v7_obj")
+    ptr_type = types.SimpleNamespace(get_pointed_object=lambda: pointed, get_type_name=lambda: "v7_obj *")
+    read_expr = types.SimpleNamespace(op=hx.cot_memptr, ea=0x1480, m=4, x=types.SimpleNamespace(type=ptr_type))
+    hx.decompile = lambda ea: types.SimpleNamespace(entry_ea=0x1480, body=[(read_expr, None)])
+    plugin.ida_funcs.get_func_qty = lambda: 1
+    plugin.ida_funcs.getn_func = lambda idx: types.SimpleNamespace(start_ea=0x1480)
+    plugin.ida_nalt.get_tinfo = lambda tif, ea: False
+
+    res = plugin.get_struct_field_xrefs("v7_obj", "b")
+    assert res["total"] == 1
+    assert res["xrefs"][0]["ea"] == "0x1480"
+    assert res["xrefs"][0]["access"] == "read"
+
+
+def test_closebase_hook_unregisters_active_server_port(plugin, tmp_path, monkeypatch):
+    import json as _json
+    reg = tmp_path / "instances.json"
+    monkeypatch.setenv("IDA_BRIDGE_INSTANCES_FILE", str(reg))
+    reg.write_text(_json.dumps({"13379": {"port": 13379, "pid": 12345}}), encoding="utf-8")
+    monkeypatch.setattr(plugin, "_server", types.SimpleNamespace(server_port=13379))
+    assert plugin.idb_hooks is not None
+    plugin.idb_hooks.closebase()
+    assert _json.loads(reg.read_text(encoding="utf-8")) == {}
+
+
+def test_round2_bookmarks_avoid_empty_comment_interr_1312_and_require_ea(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: int(str(raw), 0))
+    p.ida_bytes.is_mapped = lambda ea: ea == 0x1000
+    slots = {}
+
+    def get_bm(slot):
+        return slots.get(slot, p.idc.BADADDR)
+
+    def put_bm(ea, c1, c2, c3, slot, desc):
+        if not desc or ea == p.idc.BADADDR:
+            if slot not in slots:
+                raise RuntimeError("Internal error 1312")
+            slots.pop(slot, None)
+        else:
+            slots[slot] = (ea, desc)
+
+    p.idc.BADADDR = (1 << 64) - 1
+    p.idc.get_bookmark = get_bm
+    p.idc.put_bookmark = put_bm
+
+    assert served.post("/api/add-bookmark", {}).status_code == 400
+    assert served.post("/api/add-bookmark", {"ea": "0x9999"}).status_code == 400
+    r_add = served.post("/api/add-bookmark", {"ea": "0x1000"})
+    assert r_add.status_code == 200 and r_add.json()["success"] is True
+    assert slots[0][1] != ""
+
+    r_del_empty = served.post("/api/delete-bookmark", {"slot": 55})
+    assert r_del_empty.status_code == 200 and r_del_empty.json()["success"] is True
+    assert r_del_empty.json().get("deleted") is False
+
+    r_del_existing = served.post("/api/delete-bookmark", {"slot": 0})
+    assert r_del_existing.status_code == 200 and r_del_existing.json().get("deleted") is True
+
+
+def test_round2_blank_or_semicolon_c_declarations_return_400_not_interr_984(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+    p.idc.SetType = lambda ea, s: (_ for _ in ()).throw(RuntimeError("Internal error 984"))
+    p.idc.parse_decls = lambda s, f=0: (_ for _ in ()).throw(RuntimeError("Internal error 984"))
+
+    for blank in ("   ", ";", " ; \n\t ; "):
+        assert served.post("/api/function/0x1000/set-type", {"type": blank}).status_code == 400
+        assert served.post("/api/struct/create", {"definition": blank}).status_code == 400
+        assert served.post("/api/type/create", {"definition": blank}).status_code == 400
+        assert served.post("/api/function/0x1000/lvar-set-type", {"var": "o", "type": blank}).status_code == 400
+        batch_res = served.post("/api/batch", {
+            "mode": "best_effort",
+            "mutations": [{"op": "set-type", "ea": "0x1000", "type": blank}],
+        })
+        assert batch_res.json()["success"] is False and batch_res.json()["phase"] == "validation"
+
+
+def test_round2_watchpoint_and_update_bp_non_string_mode_return_400(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+    for bad_mode in (123, True, ["rw"]):
+        assert served.post("/api/dbg/watchpoint", {"ea": "0x1000", "mode": bad_mode}).status_code == 400
+        assert served.post("/api/dbg/update-breakpoint", {"ea": "0x1000", "mode": bad_mode}).status_code == 400
+    assert served.post("/api/dbg/update-breakpoint", {"ea": "0x1000", "elang": 123}).status_code == 400
+
+
+def test_round2_segment_create_and_reanalyze_require_bounds_and_reject_huge_ranges(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: int(str(raw), 0))
+    p.idc.plan_and_wait = lambda s, e: (_ for _ in ()).throw(AssertionError("must not call plan_and_wait"))
+    p.ida_segment.add_segm_ex = lambda *a: (_ for _ in ()).throw(AssertionError("must not call add_segm_ex"))
+
+    for path in ("/api/segment/create", "/api/reanalyze"):
+        assert served.post(path, {"end": "0x140001480"}).status_code == 400
+        assert served.post(path, {"start": "0x140001000"}).status_code == 400
+        assert served.post(path, {"start": "0x140002000", "end": "0x140001000"}).status_code == 400
+        assert served.post(path, {"start": "0x0", "end": "0x140001480"}).status_code == 400
+
+
+def test_round3_redecode_patch_at_func_start_recreates_all_insns_and_dirties_hexrays(plugin, code, monkeypatch):
+    dirty_eas = []
+    monkeypatch.setattr(plugin, "HAS_HEXRAYS", True)
+    monkeypatch.setattr(plugin.ida_hexrays, "mark_cfunc_dirty", lambda ea, close_views=False: dirty_eas.append(ea), raising=False)
+
+    def ida95_del_items(ea, flags, size):
+        code.deleted.append((ea, flags, size))
+        for addr in list(code.items):
+            if ea <= addr < ea + size:
+                # IDA 9.5 DELIT_KEEPFUNC (0x20) leaves the item at func.start_ea intact!
+                if (flags & 0x20) and addr == code.func.start_ea:
+                    continue
+                del code.items[addr]
+        return True
+
+    insn_sizes = {0x31: 2, 0xC3: 1, 0x90: 1}
+
+    def ida95_create_insn(ea):
+        # In IDA 9.5, create_insn fails (returns 0) inside the tail of an undeleted multi-byte item.
+        for head, sz in code.items.items():
+            if head < ea < head + sz:
+                return 0
+        opcode = code.mem[ea - code.base]
+        sz = insn_sizes.get(opcode, 0)
+        if sz:
+            code.items[ea] = sz
+            code.code.add(ea)
+        return sz
+
+    code.del_items = ida95_del_items
+    plugin.ida_bytes.del_items = ida95_del_items
+    plugin.idc.create_insn = ida95_create_insn
+
+    res = plugin.patch_asm_api(0x1000, "xor eax, eax; ret", nop_pad=True)
+    assert res["success"] is True
+    assert [code.items.get(ea) for ea in (0x1000, 0x1002, 0x1003, 0x1004)] == [2, 1, 1, 1]
+    assert [row["ea"] for row in res["new_disasm"]] == ["0x1000", "0x1002", "0x1003", "0x1004"]
+    assert dirty_eas == [0x1000]
+
+
+def test_round4_patch_bytes_redecodes_code_instructions_and_dirties_hexrays(plugin, code, monkeypatch):
+    dirty_eas = []
+    monkeypatch.setattr(plugin, "HAS_HEXRAYS", True)
+    monkeypatch.setattr(plugin.ida_hexrays, "mark_cfunc_dirty", lambda ea, close_views=False: dirty_eas.append(ea), raising=False)
+
+    insn_sizes = {0xB8: 5, 0x90: 1}
+
+    def ida95_del_items(ea, flags, size):
+        code.deleted.append((ea, flags, size))
+        for addr in list(code.items):
+            if ea <= addr < ea + size:
+                del code.items[addr]
+        return True
+
+    def ida95_create_insn(ea):
+        for head, sz in code.items.items():
+            if head < ea < head + sz:
+                return 0
+        sz = insn_sizes.get(code.mem[ea - code.base], 0)
+        if sz:
+            code.items[ea] = sz
+            code.code.add(ea)
+        return sz
+
+    plugin.ida_bytes.del_items = ida95_del_items
+    plugin.idc.create_insn = ida95_create_insn
+
+    # 1. Batch patch-bytes over code re-decodes on apply and restores original 5-byte instruction on rollback
+    rb = plugin.execute_batch([
+        {"op": "patch-bytes", "ea": "0x1000", "bytes": "90"},
+        {"op": "comment", "ea": "0x1000", "comment": "fail"},
+    ])
+    assert rb["rollback_complete"] is True
+    assert code.items.get(0x1000) == 5
+
+    # 2. Direct patch_bytes_at over 5-byte code instruction splits into 5 single-byte NOPs
+    res = plugin.patch_bytes_at(0x1000, "90 90 90 90 90")
+    assert res["success"] is True
+    assert [code.items.get(ea) for ea in range(0x1000, 0x1005)] == [1, 1, 1, 1, 1]
+    assert 0x1000 in dirty_eas
+
+    # 3. Direct patch_bytes_at on data (0x1009) does NOT re-decode as code
+    del_count_before = len(code.deleted)
+    res_data = plugin.patch_bytes_at(0x1009, "41")
+    assert res_data["success"] is True
+    assert len(code.deleted) == del_count_before
+
+
+def test_round4_patch_asm_rejects_crossing_function_or_adjacent_function_boundary(plugin, code, monkeypatch):
+    # 4-byte function 0x1000..0x1004 followed immediately by another function at 0x1004
+    code.items = {0x1000: 3, 0x1003: 1, 0x1004: 5}
+    code.code = set(code.items)
+    code.func.end_ea = 0x1004
+    monkeypatch.setattr(plugin.ida_funcs, "get_fchunk", lambda ea: code.func if 0x1000 <= ea < 0x1004 else None, raising=False)
+
+    for dry in (True, False):
+        with pytest.raises(ValueError, match="current function"):
+            plugin.patch_asm_api(0x1000, "mov eax, 0x10; ret", nop_pad=True, dry_run=dry)
+    batch = plugin.execute_batch([{"op": "patch-asm", "ea": "0x1000", "assembly": "mov eax, 0x10; ret", "nop_pad": True}])
+    assert batch["success"] is False and batch["phase"] == "validation"
+
+    # Non-function code before an adjacent function at 0x1004 must also reject overwriting 0x1004
+    adj = types.SimpleNamespace(start_ea=0x1004, end_ea=0x1009)
+    monkeypatch.setattr(plugin.ida_funcs, "get_fchunk", lambda ea: None, raising=False)
+    monkeypatch.setattr(plugin.ida_funcs, "get_func", lambda ea: None, raising=False)
+    monkeypatch.setattr(plugin.ida_funcs, "get_next_fchunk", lambda ea: adj if ea < 0x1004 else None, raising=False)
+    with pytest.raises(ValueError, match="adjacent function"):
+        plugin.patch_asm_api(0x1000, "mov eax, 0x10; ret", nop_pad=True, dry_run=True)
+
+
+def test_round4_undo_and_redo_use_ida_undo_kernel_and_clear_hexrays_cache(plugin, monkeypatch):
+    cleared = []
+    calls = []
+    monkeypatch.setattr(plugin, "HAS_HEXRAYS", True)
+    monkeypatch.setattr(plugin.ida_hexrays, "clear_cached_cfuncs", lambda: cleared.append(True), raising=False)
+    monkeypatch.setattr(plugin.ida_kernwin, "process_ui_action", lambda name: False, raising=False)
+
+    undo_mod = types.ModuleType("ida_undo")
+    undo_mod.perform_undo = lambda: calls.append("undo") or True
+    undo_mod.perform_redo = lambda: calls.append("redo") or True
+    monkeypatch.setitem(sys.modules, "ida_undo", undo_mod)
+
+    g0 = plugin.get_cache_stats()["generation"]
+    assert plugin.undo_action() == {"success": True}
+    assert plugin.redo_action() == {"success": True}
+    assert calls == ["undo", "redo"]
+    assert len(cleared) == 2
+    assert plugin.get_cache_stats()["generation"] >= g0 + 2
+
+
+def test_round5_delete_bookmark_clears_slot_in_place_via_badaddr_without_shifting_sparse_slots(plugin, monkeypatch):
+    bad = (1 << 64) - 1
+    slots = {}
+    monkeypatch.setattr(plugin.idc, "BADADDR", bad, raising=False)
+    monkeypatch.setattr(plugin.ida_bytes, "is_mapped", lambda ea: True, raising=False)
+    monkeypatch.setattr(plugin.idc, "get_bookmark", lambda s: slots.get(s, (bad, ""))[0], raising=False)
+    monkeypatch.setattr(plugin.idc, "get_bookmark_desc", lambda s: slots.get(s, (bad, ""))[1], raising=False)
+
+    def ida95_put_bookmark(ea, c1, c2, c3, slot, desc):
+        # IDA 9.5: put_bookmark(0, ..., "") shifts/corrupts sparse slots; only (BADADDR, ..., None) clears in-place.
+        if desc == "":
+            raise RuntimeError("Internal error 1312 / sparse compaction")
+        if ea == bad and desc is None:
+            slots.pop(slot, None)
+            return True
+        slots[slot] = (ea, desc)
+        return True
+
+    monkeypatch.setattr(plugin.idc, "put_bookmark", ida95_put_bookmark, raising=False)
+    assert plugin.add_bookmark_api(0x1000, "Main", slot=0)["success"] is True
+    assert plugin.add_bookmark_api(0x1010, "Mid", slot=5)["success"] is True
+    assert plugin.add_bookmark_api(0x1020, "Tail", slot=10)["success"] is True
+
+    d0 = plugin.delete_bookmark_api(0)
+    assert d0 == {"success": True, "slot": 0, "deleted": True}
+    remaining = plugin.get_bookmarks()["bookmarks"]
+    assert [(b["slot"], b["description"]) for b in remaining] == [(5, "Mid"), (10, "Tail")]
+
+    d10 = plugin.delete_bookmark_api(10)
+    assert d10 == {"success": True, "slot": 10, "deleted": True}
+    assert [(b["slot"], b["description"]) for b in plugin.get_bookmarks()["bookmarks"]] == [(5, "Mid")]
+    assert plugin.delete_bookmark_api(0) == {"success": True, "slot": 0, "deleted": False}
+
+
+def test_round5_create_vtable_struct_avoids_cpp_this_and_keyword_identifiers(plugin, monkeypatch):
+    import re as _re
+
+    monkeypatch.setattr(plugin.idc, "PT_TYP", 1, raising=False)
+    monkeypatch.setattr(plugin.idc, "PT_REPLACE", 0x80, raising=False)
+
+    def ida95_parse_decls(c_decl, flags=0):
+        # IDA 9.5 rejects C++ reserved words such as 'this' or 'delete' in struct/function-pointer declarations.
+        if _re.search(r"\b(?:this|delete|class|operator)\b", c_decl):
+            return 1
+        return 0
+
+    monkeypatch.setattr(plugin.idc, "parse_decls", ida95_parse_decls, raising=False)
+    monkeypatch.setattr(
+        plugin,
+        "get_vtable",
+        lambda ea, max_entries=256: {
+            "entries": [
+                {"index": 0, "name": "sub_140001000", "prototype": None},
+                {"index": 1, "name": "v7_zero", "prototype": "int __fastcall()"},
+                {"index": 2, "name": "Widget_Run", "prototype": "int __thiscall(void *this, int count)"},
+                {"index": 3, "name": "delete", "prototype": "void __fastcall(void *this)"},
+            ]
+        },
+    )
+
+    res = plugin.create_vtable_struct_api(0x5000, name="QA5_Vtable")
+    assert res["success"] is True and res.get("parse_errors", 0) == 0
+    assert not _re.search(r"\bthis\b", res["c_declaration"])
+    assert "fn_delete" in res["c_declaration"]
+
+
+def test_round5_set_name_empty_string_clears_user_name_when_dummy_name_remains(plugin, monkeypatch):
+    state = {"user_named": True}
+    monkeypatch.setattr(plugin.ida_name, "SN_NOWARN", 0x100, raising=False)
+
+    def fake_set_name(ea, name, flags=0):
+        state["user_named"] = bool(name)
+        return True
+
+    # IDA 9.5 returns auto-generated dummy name ("dword_2000") even after user name is cleared!
+    monkeypatch.setattr(plugin.ida_name, "set_name", fake_set_name, raising=False)
+    monkeypatch.setattr(plugin.ida_name, "get_name", lambda ea: "g_var" if state["user_named"] else "dword_2000", raising=False)
+    monkeypatch.setattr(plugin.ida_bytes, "get_flags", lambda ea: 1 if state["user_named"] else 0, raising=False)
+    monkeypatch.setattr(plugin.ida_bytes, "has_user_name", lambda fl: bool(fl), raising=False)
+
+    assert plugin.set_name_at(0x2000, "g_var") == {"success": True, "ea": "0x2000", "name": "g_var"}
+    assert plugin.set_name_at(0x2000, "") == {"success": True, "ea": "0x2000", "name": ""}
+
+    for bad_name in (123, None, "abc\x00def"):
+        with pytest.raises(ValueError):
+            plugin.set_name_at(0x2000, bad_name)
+
+
+def test_round7_redecode_and_rollback_preserve_func_metadata_regvars_and_inline_comments(plugin, code, monkeypatch):
+    func_cmts = {(0x1000, False): "fn_reg_cmt", (0x1000, True): "fn_rep_cmt"}
+    restored_regvars = []
+    applied_tinfo = []
+    saved_lvars = []
+
+    code.func.end_ea = 0x1009
+    code.func.color = 0x112233
+    code.func.regvarqty = 1
+    code.func.regvars = [types.SimpleNamespace(start_ea=0x1000, end_ea=0x1009, canon="rcx", user="o", cmt="v7_obj *")]
+    code.comments[(0x1000, False)] = "head0_cmt"
+    code.comments[(0x1005, True)] = "head5_rep"
+
+    monkeypatch.setattr(plugin, "HAS_HEXRAYS", True)
+    monkeypatch.setattr(plugin.idc, "get_func_cmt", lambda ea, rep: func_cmts.get((ea, bool(rep)), ""), raising=False)
+    monkeypatch.setattr(plugin.idc, "set_func_cmt", lambda ea, val, rep: func_cmts.__setitem__((ea, bool(rep)), val) or True, raising=False)
+
+    frame_mod = types.ModuleType("ida_frame")
+    frame_mod.add_func_regvar = lambda fn_ea, s, e, c, u, cmt: restored_regvars.append((fn_ea, s, e, c, u, cmt)) or 0
+    monkeypatch.setitem(sys.modules, "ida_frame", frame_mod)
+
+    monkeypatch.setattr(plugin.ida_typeinf, "tinfo_t", lambda: "TINFO_OBJ", raising=False)
+    monkeypatch.setattr(plugin.ida_nalt, "get_tinfo", lambda tif, ea: ea == 0x1000, raising=False)
+    monkeypatch.setattr(plugin.ida_typeinf, "apply_tinfo", lambda ea, tif, fl: applied_tinfo.append((ea, tif)) or True, raising=False)
+    monkeypatch.setattr(plugin.ida_hexrays, "lvar_uservec_t", lambda: "LVAR_VEC", raising=False)
+    monkeypatch.setattr(plugin.ida_hexrays, "restore_user_lvar_settings", lambda lv, ea: ea == 0x1000, raising=False)
+    monkeypatch.setattr(plugin.ida_hexrays, "save_user_lvar_settings", lambda ea, lv: saved_lvars.append((ea, lv)) or True, raising=False)
+    monkeypatch.setattr(plugin.ida_hexrays, "mark_cfunc_dirty", lambda ea, close_views=False: None, raising=False)
+
+    insn_sizes = {0xB8: 5, 0x31: 2, 0xC3: 1, 0x90: 1}
+
+    def ida95_get_cmt(ea, rep):
+        head = code.items and max(s for s in list(code.items) + list(range(0x1009, 0x1010)) if s <= ea)
+        return code.comments.get((head, bool(rep)), "")
+
+    def ida95_del_items(ea, flags, size):
+        code.deleted.append((ea, flags, size))
+        # IDA 9.5 without DELIT_KEEPFUNC drops func_t (and its comments/regvars/tinfo/lvars) when deleting func.start_ea,
+        # and del_items clears inline comments across deleted item heads.
+        if ea == code.func.start_ea and not (flags & 0x20):
+            code.func_lost = True
+            func_cmts.clear()
+            code.func = types.SimpleNamespace(start_ea=0x1000, end_ea=0x1005, color=0xFFFFFFFF, regvarqty=0, regvars=[])
+        for addr in list(code.items):
+            if ea <= addr < ea + size:
+                if (flags & 0x20) and addr == 0x1000:
+                    continue
+                del code.items[addr]
+                code.comments.pop((addr, False), None)
+                code.comments.pop((addr, True), None)
+        return True
+
+    def ida95_create_insn(ea):
+        for head, sz in code.items.items():
+            if head < ea < head + sz:
+                return 0
+        sz = insn_sizes.get(code.mem[ea - code.base], 0)
+        if sz:
+            code.items[ea] = sz
+            code.code.add(ea)
+        return sz
+
+    plugin.idc.get_cmt = ida95_get_cmt
+    plugin.ida_bytes.del_items = ida95_del_items
+    plugin.idc.create_insn = ida95_create_insn
+
+    # 1. Batch coalescing 0x1000 (5B) + 0x1005 (1B) via 6-byte mov eax, 0x10; ret then failing on op 1 must restore everything
+    rb = plugin.execute_batch([
+        {"op": "patch-asm", "ea": "0x1000", "assembly": "mov eax, 0x10; ret", "nop_pad": True},
+        {"op": "comment", "ea": "0x1000", "comment": "fail"},
+    ])
+    assert rb["rollback_complete"] is True
+    assert func_cmts == {(0x1000, False): "fn_reg_cmt", (0x1000, True): "fn_rep_cmt"}
+    assert code.comments.get((0x1000, False)) == "head0_cmt"
+    assert code.comments.get((0x1005, True)) == "head5_rep"
+    assert restored_regvars[-1] == (0x1000, 0x1000, 0x1009, "rcx", "o", "v7_obj *")
+    assert applied_tinfo[-1] == (0x1000, "TINFO_OBJ")
+    assert saved_lvars[-1] == (0x1000, "LVAR_VEC")
+
+    # 2. Direct patch_asm at func.start_ea decodes all 4 insns AND keeps comments only on head 0x1000 (no tail duplication)
+    res = plugin.patch_asm_api(0x1000, "xor eax, eax; ret", nop_pad=True)
+    assert res["success"] is True
+    assert [code.items.get(ea) for ea in (0x1000, 0x1002, 0x1003, 0x1004)] == [2, 1, 1, 1]
+    assert func_cmts == {(0x1000, False): "fn_reg_cmt", (0x1000, True): "fn_rep_cmt"}
+    assert code.comments.get((0x1000, False)) == "head0_cmt"
+    assert (0x1002, False) not in code.comments and (0x1003, False) not in code.comments
+
+
+def test_round8_set_segment_attrs_validates_all_fields_before_mutating_live_segment(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+    monkeypatch.setattr(p.ida_segment, "SEGPERM_READ", 4, raising=False)
+    monkeypatch.setattr(p.ida_segment, "SEGPERM_WRITE", 2, raising=False)
+    monkeypatch.setattr(p.ida_segment, "SEGPERM_EXEC", 1, raising=False)
+
+    seg_names, seg_classes = [], []
+    seg = types.SimpleNamespace(perm=5, updated=0)
+    seg.update = lambda: setattr(seg, "updated", seg.updated + 1)
+    monkeypatch.setattr(p.ida_segment, "getseg", lambda ea: seg, raising=False)
+    monkeypatch.setattr(p.ida_segment, "set_segm_name", lambda s, n: seg_names.append(n) or True, raising=False)
+    monkeypatch.setattr(p.ida_segment, "set_segm_class", lambda s, c: seg_classes.append(c) or True, raising=False)
+
+    for bad_payload in (
+        {"ea": "0x1000", "perm": None},
+        {"ea": "0x1000", "perm": 123},
+        {"ea": "0x1000", "perm": True},
+        {"ea": "0x1000", "perm": ["r"]},
+        {"ea": "0x1000", "perm": {"r": False}},
+        {"ea": "0x1000", "perm": ""},
+        {"ea": "0x1000", "perm": "rwxz"},
+        {"ea": "0x1000", "name": ".text2", "perm": None},
+        {"ea": "0x1000", "name": None},
+        {"ea": "0x1000", "name": 123},
+        {"ea": "0x1000", "class": None},
+        {"ea": "0x1000", "class": 123},
+    ):
+        resp = served.post("/api/segment/set-attrs", bad_payload)
+        assert resp.status_code == 400, (bad_payload, resp.status_code, resp.text)
+        assert seg.perm == 5 and seg.updated == 0
+        assert seg_names == [] and seg_classes == []
+
+    ok = served.post("/api/segment/set-attrs", {"ea": "0x1000", "name": ".code", "class": "CODE", "perm": "rw-"})
+    assert ok.status_code == 200 and ok.json()["success"] is True
+    assert seg.perm == 6 and seg.updated == 1
+    assert seg_names == [".code"] and seg_classes == ["CODE"]
+
+
+def test_round8_verify_live_contract_matches_v7_version_and_tool_count():
+    from pathlib import Path
+    import mcp_server
+
+    verify_live_src = (Path(__file__).resolve().parent / "integration" / "verify_live.py").read_text(encoding="utf-8")
+    assert "len(tools) == 138" in verify_live_src
+    assert f"ping['version'] == '{mcp_server.__version__}'" in verify_live_src
+
+
+def test_round9_ntfs_ads_and_trailing_dots_blocked_on_sensitive_bridge_files(plugin, tmp_path):
+    from unittest.mock import Mock, patch
+    import cli
+    import mcp_server
+    from core import headless, mcp_config
+
+    inst = tmp_path / ".ph4ntom_ida_instances.json"
+    inst.write_text('{"orig": 1}', encoding="utf-8")
+    tok = tmp_path / ".ph4ntom_ida_bridge_token"
+    tok.write_text("secret_tok", encoding="utf-8")
+    nonexist_inst = tmp_path / "sub" / ".ph4ntom_ida_instances.json"
+
+    variants = [
+        f"{inst}...",
+        f"{inst} . ",
+        f"{inst}::$DATA",
+        f"{inst}:stream:$DATA",
+        f"{nonexist_inst}::$DATA",
+        f"{tok}...",
+        f"{tok}:alt",
+        f"{tok}:alt:$DATA",
+    ]
+    for raw in variants:
+        with pytest.raises(ValueError, match="credential|registry|alternate data stream"):
+            mcp_server._safe_client_file_path(raw)
+        with pytest.raises(PermissionError, match="credential|registry|alternate data stream"):
+            plugin._validate_trusted_file_path(raw, write=True, roots=[str(tmp_path)])
+        with pytest.raises(headless.HeadlessError, match="credential|registry|alternate data stream"):
+            headless.validate_binary_path(raw)
+        with pytest.raises(ValueError, match="credential|registry|alternate data stream"):
+            mcp_config.configure("cursor", install=True, config_path=raw)
+
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=None)
+    client.post.return_value = {"status": "ok"}
+    with patch("cli.BridgeClient", return_value=client):
+        rc = cli.main(["--compact", "evidence", "--save", str(tok)])
+    assert rc == 1
+    assert inst.read_text(encoding="utf-8") == '{"orig": 1}'
+    assert tok.read_text(encoding="utf-8") == "secret_tok"
+
+
+def test_round9_string_write_handlers_reject_nul_bytes_and_bad_types_before_mutating_idb(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+    monkeypatch.setattr(p, "HAS_HEXRAYS", True)
+
+    def boom(*_a, **_kw):
+        raise AssertionError("SWIG mutator must not be called on NUL/non-str input")
+
+    monkeypatch.setattr(p.ida_name, "set_name", boom, raising=False)
+    monkeypatch.setattr(p.idc, "set_func_cmt", boom, raising=False)
+    monkeypatch.setattr(p.idc, "set_cmt", boom, raising=False)
+    monkeypatch.setattr(p.ida_hexrays, "decompile", boom, raising=False)
+    monkeypatch.setattr(p.idc, "add_enum", boom, raising=False)
+    monkeypatch.setattr(p.idc, "del_enum", boom, raising=False)
+    monkeypatch.setattr(p.idc, "create_struct", boom, raising=False)
+    monkeypatch.setattr(p.ida_typeinf, "del_numbered_type", boom, raising=False)
+    monkeypatch.setattr(p.ida_typeinf, "add_til", boom, raising=False)
+
+    cases = [
+        ("/api/function/0x1000/rename", {"name": "bad\x00name"}),
+        ("/api/function/0x1000/comment", {"comment": "trunc\x00tail"}),
+        ("/api/function/0x1000/comment", {"comment": 123}),
+        ("/api/address/0x1000/comment", {"comment": "trunc\x00tail"}),
+        ("/api/address/0x1000/comment", {"comment": ["x"]}),
+        ("/api/function/0x1000/lvar-rename", {"old": "o", "new": "lv\x00tail"}),
+        ("/api/function/0x1000/lvar-rename", {"old": "o\x00x", "new": "lv"}),
+        ("/api/function/0x1000/lvar-comment", {"var": "o", "comment": "bad\x00cmt"}),
+        ("/api/enum/create", {"name": "en\x00tail", "width": 4}),
+        ("/api/delete-struct", {"name": "KeepMeStruct\x00_other"}),
+        ("/api/delete-enum", {"name": "KeepMeEnum\x00_other"}),
+        ("/api/type/delete", {"name": "KeepMeType\x00_other"}),
+        ("/api/apply-struct", {"ea": "0x1000", "struct": "KeepMeStruct\x00_other"}),
+        ("/api/type-library/load", {"name": "mssdk\x00_other"}),
+    ]
+    for path, body in cases:
+        resp = served.post(path, body)
+        assert resp.status_code == 400, (path, body, resp.status_code, resp.text)
+
+
+def test_round9_dbg_load_remote_true_requires_backend_name_and_never_loads_local_debugger(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "ALLOW_DBG_START", False)
+    monkeypatch.setattr(p, "ALLOW_SCRIPT_EXECUTION", False)
+    monkeypatch.setattr(p, "_auto_select_debugger", lambda *_a: (_ for _ in ()).throw(AssertionError("must not auto-select local debugger")))
+
+    for payload in ({"remote": True}, {"name": "", "remote": True}, {"name": "   ", "remote": True}, {"name": 123, "remote": True}):
+        resp = served.post("/api/dbg/load", payload)
+        assert resp.status_code == 400, (payload, resp.status_code, resp.text)
+
+
+def test_round9_add_enum_member_rejects_value_overflowing_enum_byte_width(served, monkeypatch):
+    p = served.plugin
+    added = []
+    monkeypatch.setattr(p.idc, "BADADDR", (1 << 64) - 1, raising=False)
+    monkeypatch.setattr(p.idc, "get_enum", lambda name: 42, raising=False)
+    monkeypatch.setattr(p.idc, "get_enum_width", lambda eid: 1, raising=False)
+    monkeypatch.setattr(p.idc, "add_enum_member", lambda eid, m, v: added.append((eid, m, v)) or 0, raising=False)
+
+    bad_hi = served.post("/api/enum/add-member", {"enum": "AtomE", "member": "EM_OVERFLOW", "value": 74565})
+    bad_lo = served.post("/api/enum/add-member", {"enum": "AtomE", "member": "EM_UNDERFLOW", "value": -129})
+    assert bad_hi.status_code == 400 and bad_lo.status_code == 400
+    assert added == []
+
+    ok_hi = served.post("/api/enum/add-member", {"enum": "AtomE", "member": "EM_MAX", "value": 255})
+    ok_lo = served.post("/api/enum/add-member", {"enum": "AtomE", "member": "EM_MIN", "value": -128})
+    assert ok_hi.status_code == 200 and ok_hi.json()["success"] is True
+    assert ok_lo.status_code == 200 and ok_lo.json()["success"] is True
+    assert len(added) == 2
+
+
+def test_round10_parse_ea_batch_and_url_reject_nul_bytes_without_mutating_idb(served, monkeypatch):
+    p = served.plugin
+    # Simulate SWIG C-string truncation at first NUL byte in symbol lookup!
+    monkeypatch.setattr(p, "_lookup_named_base_ea_inner", lambda s: 0x1000 if s.split("\x00", 1)[0] == "v7_zero" else None)
+    monkeypatch.setattr(p.ida_funcs, "del_func", lambda ea: (_ for _ in ()).throw(AssertionError("del_func must not run")), raising=False)
+
+    for raw_ea in ("v7_zero\x00_ignored", "v7_zero%00_ignored", "0x1000\x00"):
+        with pytest.raises(ValueError):
+            p.parse_ea(raw_ea)
+        r = served.post("/api/delete-func", {"ea": raw_ea})
+        assert r.status_code == 400
+
+    rb = served.post("/api/batch", {"mutations": [{"op": "comment-func", "ea": "v7_zero\x00_other", "comment": "x"}]})
+    assert rb.json()["success"] is False and rb.json()["phase"] == "validation"
+
+    r_get = served.get("/api/struct/v7_obj%00bogus")
+    assert r_get.status_code == 400
+
+
+def test_round10_add_struct_member_and_dbg_string_fields_reject_nul_and_bad_types(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+    monkeypatch.setattr(p.ida_typeinf, "parse_decl", lambda *_a: (_ for _ in ()).throw(AssertionError("parse_decl must not run")), raising=False)
+
+    for bad_type in ("int;\x00extra", ";", "   ", 123):
+        r = served.post("/api/struct/add-member", {"struct": "KeepStruct", "member": "z", "size": 4, "type": bad_type})
+        assert r.status_code == 400, (bad_type, r.status_code, r.text)
+
+    for path, payload in (
+        ("/api/dbg/exceptions", {"code": "0xC0000094", "name": "QA_EXC\x00_HIDDEN"}),
+        ("/api/dbg/exceptions", {"code": "0xC0000094", "desc": "DESC\x00_HIDDEN"}),
+        ("/api/dbg/exceptions", {"code": "0xC0000094", "name": 123}),
+        ("/api/dbg/exceptions", {"code": "0xC0000094", "desc": 123}),
+        ("/api/dbg/set-reg", {"reg": "rax\x00bad", "value": 1}),
+        ("/api/dbg/breakpoint", {"ea": "0x1000", "elang": "Python\x00bad"}),
+        ("/api/dbg/breakpoint", {"ea": "0x1000", "mode": "exec\x00bad"}),
+        ("/api/dbg/breakpoint", {"ea": "0x1000", "action": "stop\x00bad"}),
+        ("/api/dbg/update-breakpoint", {"ea": "0x1000", "elang": "Python\x00bad"}),
+    ):
+        r = served.post(path, payload)
+        assert r.status_code == 400, (path, payload, r.status_code, r.text)
+
+
+def test_round10_apply_struct_make_data_make_code_check_segment_end_before_del_items(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: int(str(raw), 0))
+    monkeypatch.setattr(p.idc, "BADADDR", (1 << 64) - 1, raising=False)
+    monkeypatch.setattr(p.idc, "get_struc_id", lambda name: 7, raising=False)
+    monkeypatch.setattr(p.idc, "get_struc_size", lambda sid: 16, raising=False)
+    seg = types.SimpleNamespace(start_ea=0x1000, end_ea=0x3000)
+    monkeypatch.setattr(p.ida_segment, "getseg", lambda ea: seg if 0x1000 <= ea < 0x3000 else None, raising=False)
+    deleted = []
+    monkeypatch.setattr(p.idc, "del_items", lambda ea, fl, sz: deleted.append((ea, sz)), raising=False)
+
+    for path, payload in (
+        ("/api/apply-struct", {"ea": "0x2ffc", "struct": "Big16"}),
+        ("/api/make-data", {"ea": "0x2ffc", "size": 16}),
+        ("/api/make-code", {"ea": "0x2ffc", "size": 16}),
+        ("/api/undefine", {"ea": "0x2ffc", "size": 16}),
+        ("/api/apply-struct", {"ea": "0x9000", "struct": "Big16"}),
+    ):
+        r = served.post(path, payload)
+        assert r.status_code == 400, (path, payload, r.status_code, r.text)
+    assert deleted == []
+
+
+def test_round10_large_unauthorized_and_chunked_posts_return_clean_json_without_connection_reset(served):
+    import requests as _req
+
+    big_payload = {"pad": "X" * (3 * 1024 * 1024)}
+    r_401 = _req.post(f"{served.base}/api/patch-bytes", headers={"Authorization": "Bearer wrong"}, json=big_payload, timeout=5)
+    assert r_401.status_code == 401 and r_401.json()["success"] is False
+
+    r_403 = _req.post(
+        f"{served.base}/api/patch-bytes",
+        headers={**served.headers, "Origin": "https://evil.local"},
+        json=big_payload,
+        timeout=5,
+    )
+    assert r_403.status_code == 403 and r_403.json()["success"] is False
+
+    r_chunked = _req.post(
+        f"{served.base}/api/patch-bytes",
+        headers={**served.headers, "Content-Type": "application/json"},
+        data=(b"X" * 32768 for _ in range(32)),
+        timeout=5,
+    )
+    assert r_chunked.status_code == 400 and r_chunked.json()["success"] is False
+
+
+def test_round10_cli_launch_validates_binary_path_against_credentials_and_ads(tmp_path, capsys):
+    import json
+    from unittest.mock import patch
+    import cli
+
+    tok = tmp_path / ".ph4ntom_ida_bridge_token"
+    tok.write_text("secret", encoding="utf-8")
+    exe = tmp_path / "sample.exe"
+    exe.write_bytes(b"MZ")
+
+    with patch("cli.subprocess.Popen") as popen:
+        for bad_bin in (str(tok), f"{tok}...", f"{exe}::$DATA"):
+            rc = cli.main(["--compact", "launch", bad_bin])
+            out = json.loads(capsys.readouterr().out)
+            assert rc == 1 and out["success"] is False
+        assert popen.call_count == 0
+
+
+def test_round11_breakpoint_whitespace_condition_never_sets_python_elang_and_rejects_bad_types(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+    monkeypatch.setattr(p, "ALLOW_SCRIPT_EXECUTION", False)
+
+    dbg_mod = types.ModuleType("ida_dbg")
+
+    class _FakeBpt:
+        def __init__(self):
+            self.ea = 0x1000
+            self.condition = ""
+            self.elang = ""
+            self.pass_count = 0
+            self.flags = 8
+            self.size = 1
+            self.type = 4
+
+    stored = {}
+    dbg_mod.bpt_t = _FakeBpt
+    dbg_mod.add_bpt = lambda ea, *rest: stored.__setitem__(ea, _FakeBpt()) or True
+
+    def ida95_get_bpt(ea, bp):
+        if ea not in stored:
+            return False
+        src = stored[ea]
+        bp.condition, bp.elang, bp.flags, bp.pass_count = src.condition, src.elang, src.flags, src.pass_count
+        return True
+
+    def ida95_update_bpt(bp):
+        # IDA 9.5 crashes if update_bpt receives whitespace condition or Python elang without a non-empty condition!
+        if bp.condition != bp.condition.strip() or (bp.elang and not bp.condition.strip()):
+            raise RuntimeError("IDA 9.5 crash on whitespace/empty conditional Python breakpoint")
+        stored[bp.ea] = bp
+        return True
+
+    dbg_mod.get_bpt = ida95_get_bpt
+    dbg_mod.update_bpt = ida95_update_bpt
+    monkeypatch.setitem(sys.modules, "ida_dbg", dbg_mod)
+
+    for path, payload in (
+        ("/api/dbg/breakpoint", {"ea": "0x1000", "condition": "   "}),
+        ("/api/dbg/watchpoint", {"ea": "0x1000", "condition": "   "}),
+        ("/api/dbg/breakpoints/import", {"breakpoints": [{"ea": "0x1000", "condition": "   "}]}),
+        ("/api/dbg/update-breakpoint", {"ea": "0x1000", "condition": "   ", "elang": "Python"}),
+        ("/api/dbg/update-breakpoint", {"ea": "0x1000", "elang": "Python"}),
+    ):
+        r = served.post(path, payload)
+        assert r.status_code == 200 and r.json()["success"] is True, (path, payload, r.status_code, r.text)
+
+    for bad_cond in (123, ["x"], "eax == 1\x00bad"):
+        assert served.post("/api/dbg/breakpoint", {"ea": "0x1000", "condition": bad_cond}).status_code == 400
+        assert served.post("/api/dbg/update-breakpoint", {"ea": "0x1000", "condition": bad_cond}).status_code == 400
+
+
+def test_round11_breakpoint_falsy_invalid_pass_count_and_size_rejected_before_add_bpt(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+
+    dbg_mod = types.ModuleType("ida_dbg")
+    added = []
+    dbg_mod.add_bpt = lambda *args: added.append(args) or True
+    monkeypatch.setitem(sys.modules, "ida_dbg", dbg_mod)
+
+    for bad_val in (None, False, "", [], {}):
+        r1 = served.post("/api/dbg/breakpoint", {"ea": "0x1000", "pass_count": bad_val})
+        r2 = served.post("/api/dbg/breakpoint", {"ea": "0x1000", "size": bad_val})
+        r3 = served.post("/api/dbg/watchpoint", {"ea": "0x1000", "pass_count": bad_val})
+        r4 = served.post("/api/dbg/watchpoint", {"ea": "0x1000", "size": bad_val})
+        assert (r1.status_code, r2.status_code, r3.status_code, r4.status_code) == (400, 400, 400, 400)
+    assert served.post("/api/dbg/breakpoint", {"ea": "0x1000", "log_regs": 123}).status_code == 400
+    assert added == []
+
+
+def test_round12_dbg_import_bps_validates_before_clearing_and_never_falls_back_to_zero(served, monkeypatch):
+    p = served.plugin
+
+    def fake_parse_ea(raw):
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        s = str(raw).strip()
+        if "\x00" in s or "%00" in s.lower():
+            raise ValueError("NUL byte in ea")
+        if s.startswith("0x") or s.isdigit():
+            return int(s, 0)
+        raise ValueError(f"Unresolved module+RVA: {s}")
+
+    monkeypatch.setattr(p, "parse_ea", fake_parse_ea)
+    monkeypatch.setattr(p, "ALLOW_SCRIPT_EXECUTION", False)
+
+    dbg_mod = types.ModuleType("ida_dbg")
+
+    class _FakeBpt:
+        def __init__(self, ea=0):
+            self.ea = ea
+            self.size = 1
+            self.type = 4
+            self.flags = 8
+            self.pass_count = 0
+            self.condition = ""
+            self.elang = ""
+
+        def is_hwbpt(self):
+            return False
+
+    stored = {0x1000: _FakeBpt(0x1000)}
+    dbg_mod.bpt_t = _FakeBpt
+    dbg_mod.get_bpt_qty = lambda: len(stored)
+
+    def getn_bpt(idx, bp):
+        eas = sorted(stored)
+        if not (0 <= idx < len(eas)):
+            return False
+        src = stored[eas[idx]]
+        bp.ea, bp.size, bp.type, bp.flags = src.ea, src.size, src.type, src.flags
+        return True
+
+    dbg_mod.getn_bpt = getn_bpt
+    dbg_mod.get_bpt = lambda ea, bp: ea in stored
+    dbg_mod.update_bpt = lambda bp: True
+    dbg_mod.add_bpt = lambda ea, *rest: stored.__setitem__(ea, _FakeBpt(ea)) or True
+    dbg_mod.del_bpt = lambda ea: stored.pop(ea, None) is not None
+    monkeypatch.setitem(sys.modules, "ida_dbg", dbg_mod)
+
+    for bad_payload in (
+        {"breakpoints": [], "clear_existing": "false"},
+        {"breakpoints": [], "clear_existing": 1},
+        {"breakpoints": [], "clear_existing": None},
+        {"clear_existing": True, "breakpoints": ["not_a_dict"]},
+        {"clear_existing": True, "breakpoints": [{}]},
+        {"clear_existing": True, "breakpoints": [{"ea": "0x2000", "pass_count": False}]},
+        {"clear_existing": True, "breakpoints": [{"ea": "0x2000", "mode": False}]},
+        {"clear_existing": True, "breakpoints": [{"ea": "0x2000", "elang": 0}]},
+        {"clear_existing": True, "breakpoints": [{"ea": "0x2000", "hardware": "false"}]},
+        {"clear_existing": True, "breakpoints": [{"module_rva": "v7_zero\x00evil", "ea": "0x2000"}]},
+        {"clear_existing": True, "breakpoints": [{"ea": "0x2000\x00evil"}]},
+    ):
+        r = served.post("/api/dbg/breakpoints/import", bad_payload)
+        assert r.status_code == 400, (bad_payload, r.status_code, r.text)
+        assert set(stored) == {0x1000}, f"Existing breakpoint was wiped on invalid payload {bad_payload}"
+
+    # Unresolved module_rva without explicit ea must NOT fall back to 0x0!
+    r_unres = served.post("/api/dbg/breakpoints/import", {
+        "breakpoints": [{"module_rva": "nonexistent_ghost.dll+0x1234"}],
+    })
+    assert r_unres.status_code == 200
+    body_unres = r_unres.json()
+    assert body_unres["success"] is False
+    assert body_unres["restored_count"] == 0
+    assert len(body_unres["errors"]) == 1
+    assert 0 not in stored and set(stored) == {0x1000}
+
+    # Unresolved module_rva WITH explicit valid ea falls back to explicit ea cleanly
+    r_fb = served.post("/api/dbg/breakpoints/import", {
+        "clear_existing": True,
+        "breakpoints": [{"module_rva": "nonexistent_ghost.dll+0x1234", "ea": "0x2000"}],
+    })
+    assert r_fb.status_code == 200 and r_fb.json()["success"] is True
+    assert set(stored) == {0x2000}
+
+
+def test_round12_write_post_routes_require_explicit_ea_slot_or_code_without_mutating_zero(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "ALLOW_DBG_START", True)
+    monkeypatch.setattr(p, "ALLOW_SCRIPT_EXECUTION", True)
+    monkeypatch.setattr(p, "parse_ea", lambda raw: int(str(raw), 0))
+
+    mutated = []
+
+    def forbid(*args, **kwargs):
+        mutated.append((args, kwargs))
+        raise AssertionError("Mutator must not be called when required address/slot/code is omitted")
+
+    monkeypatch.setattr(p.ida_funcs, "add_func", forbid, raising=False)
+    monkeypatch.setattr(p.ida_funcs, "del_func", forbid, raising=False)
+    monkeypatch.setattr(p.idc, "set_color", forbid, raising=False)
+    monkeypatch.setattr(p.ida_bytes, "patch_bytes", forbid, raising=False)
+    monkeypatch.setattr(p.idc, "del_items", forbid, raising=False)
+    monkeypatch.setattr(p.idc, "create_insn", forbid, raising=False)
+    monkeypatch.setattr(p.ida_name, "set_name", forbid, raising=False)
+    monkeypatch.setattr(p.idc, "put_bookmark", forbid, raising=False)
+    monkeypatch.setattr(p.ida_segment, "del_segm", forbid, raising=False)
+    monkeypatch.setattr(p.idc, "jumpto", forbid, raising=False)
+
+    dbg_mod = types.ModuleType("ida_dbg")
+    dbg_mod.add_bpt = forbid
+    dbg_mod.del_bpt = forbid
+    dbg_mod.enable_bpt = forbid
+    dbg_mod.disable_bpt = forbid
+    dbg_mod.update_bpt = forbid
+    dbg_mod.run_to = forbid
+    dbg_mod.attach_process = forbid
+    dbg_mod.set_reg_val = forbid
+    dbg_mod.select_thread = forbid
+    dbg_mod.define_exception = forbid
+    dbg_mod.is_debugger_on = lambda: True
+    monkeypatch.setitem(sys.modules, "ida_dbg", dbg_mod)
+
+    for path, payload in (
+        ("/api/make-func", {}),
+        ("/api/delete-func", {}),
+        ("/api/set-color", {}),
+        ("/api/set-color", {"ea": "0x1000"}),
+        ("/api/vtable/create-struct", {}),
+        ("/api/patch-bytes", {}),
+        ("/api/patch-bytes", {"bytes": "90"}),
+        ("/api/make-code", {}),
+        ("/api/make-data", {}),
+        ("/api/undefine", {}),
+        ("/api/set-name", {}),
+        ("/api/set-name", {"ea": "0x1000"}),
+        ("/api/apply-struct", {}),
+        ("/api/delete-bookmark", {}),
+        ("/api/delete-bookmark", {"slot": None}),
+        ("/api/delete-bookmark", {"slot": ""}),
+        ("/api/segment/delete", {}),
+        ("/api/segment/set-attrs", {}),
+        ("/api/navigate", {}),
+        ("/api/dbg/attach", {}),
+        ("/api/dbg/breakpoint", {}),
+        ("/api/dbg/breakpoint", {"ea": ""}),
+        ("/api/dbg/breakpoint", {"ea": None}),
+        ("/api/dbg/watchpoint", {}),
+        ("/api/dbg/del-breakpoint", {}),
+        ("/api/dbg/toggle-breakpoint", {}),
+        ("/api/dbg/update-breakpoint", {}),
+        ("/api/dbg/run-to", {}),
+        ("/api/dbg/write-memory", {"bytes": "90"}),
+        ("/api/dbg/set-reg", {}),
+        ("/api/dbg/set-reg", {"reg": "rax"}),
+        ("/api/dbg/thread-action", {}),
+        ("/api/dbg/exceptions", {}),
+        ("/api/dbg/appcall", {}),
+    ):
+        r = served.post(path, payload)
+        assert r.status_code == 400, (path, payload, r.status_code, r.text)
+    assert mutated == []
+
+    # Explicit address 0 / slot 0 / code 0 must remain valid for 0-based firmware and slot 0!
+    bp_zero = []
+    dbg_mod.add_bpt = lambda ea, *rest: bp_zero.append(ea) or True
+    r_bp0 = served.post("/api/dbg/breakpoint", {"ea": "0x0"})
+    assert r_bp0.status_code == 200 and bp_zero == [0]
+
+
+def test_round12_strict_booleans_reject_string_false_and_non_bools_across_routes(served, monkeypatch):
+    p = served.plugin
+    monkeypatch.setattr(p, "parse_ea", lambda raw: 0x1000)
+
+    dbg_mod = types.ModuleType("ida_dbg")
+    dbg_mod.is_debugger_on = lambda: False
+    dbg_mod.add_bpt = lambda *_a: (_ for _ in ()).throw(AssertionError("add_bpt must not run on bad bool"))
+    dbg_mod.enable_bpt = lambda *_a: (_ for _ in ()).throw(AssertionError("enable_bpt must not run on bad bool"))
+    dbg_mod.define_exception = lambda *_a: (_ for _ in ()).throw(AssertionError("define_exception must not run on bad bool"))
+    monkeypatch.setitem(sys.modules, "ida_dbg", dbg_mod)
+
+    for bad_bool in ("false", "true", 0, 1, [], {}):
+        for path, payload in (
+            ("/api/dbg/breakpoint", {"ea": "0x1000", "hardware": bad_bool}),
+            ("/api/dbg/breakpoint", {"ea": "0x1000", "trace_only": bad_bool}),
+            ("/api/dbg/breakpoint", {"ea": "0x1000", "enabled": bad_bool}),
+            ("/api/dbg/breakpoint", {"ea": "0x1000", "auto_continue": bad_bool}),
+            ("/api/dbg/breakpoint", {"ea": "0x1000", "delete": bad_bool}),
+            ("/api/dbg/watchpoint", {"ea": "0x1000", "trace_only": bad_bool}),
+            ("/api/dbg/watchpoint", {"ea": "0x1000", "enabled": bad_bool}),
+            ("/api/dbg/watchpoint", {"ea": "0x1000", "auto_continue": bad_bool}),
+            ("/api/dbg/toggle-breakpoint", {"ea": "0x1000", "enable": bad_bool}),
+            ("/api/dbg/toggle-breakpoint", {"ea": "0x1000", "enabled": bad_bool}),
+            ("/api/dbg/update-breakpoint", {"ea": "0x1000", "trace_only": bad_bool}),
+            ("/api/dbg/update-breakpoint", {"ea": "0x1000", "enabled": bad_bool}),
+            ("/api/dbg/update-breakpoint", {"ea": "0x1000", "auto_continue": bad_bool}),
+            ("/api/dbg/step-into", {"wait": bad_bool}),
+            ("/api/dbg/step-over", {"wait": bad_bool}),
+            ("/api/dbg/step-out", {"wait": bad_bool}),
+            ("/api/dbg/continue", {"wait": bad_bool}),
+            ("/api/dbg/run-to", {"ea": "0x1000", "wait": bad_bool}),
+            ("/api/dbg/wait", {"resume": bad_bool}),
+            ("/api/dbg/wait", {"wait_for_suspend": bad_bool}),
+            ("/api/dbg/wait", {"silent": bad_bool}),
+            ("/api/dbg/evidence", {"include_stack": bad_bool}),
+            ("/api/dbg/evidence", {"include_modules": bad_bool}),
+            ("/api/dbg/evidence", {"include_breakpoints": bad_bool}),
+            ("/api/dbg/trace/configure", {"insn": bad_bool}),
+            ("/api/dbg/trace/configure", {"func": bad_bool}),
+            ("/api/dbg/trace/configure", {"bblk": bad_bool}),
+            ("/api/dbg/trace/configure", {"step": bad_bool}),
+            ("/api/dbg/exceptions", {"code": "0xC0000005", "break": bad_bool}),
+            ("/api/dbg/exceptions", {"code": "0xC0000005", "handle": bad_bool}),
+            ("/api/dbg/exceptions", {"code": "0xC0000005", "msg": bad_bool}),
+            ("/api/dbg/exceptions", {"code": "0xC0000005", "silent": bad_bool}),
+            ("/api/dbg/exceptions", {"code": "0xC0000005", "save": bad_bool}),
+            ("/api/function/0x1000/comment", {"comment": "hi", "repeatable": bad_bool}),
+            ("/api/address/0x1000/comment", {"comment": "hi", "repeatable": bad_bool}),
+            ("/api/struct/create", {"definition": "struct S { int x; };", "replace": bad_bool}),
+        ):
+            r = served.post(path, payload)
+            assert r.status_code == 400, (path, payload, r.status_code, r.text)
+
+
+
+
+
+
+
+
+
+
+
+

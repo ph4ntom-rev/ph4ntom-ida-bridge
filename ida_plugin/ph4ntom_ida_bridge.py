@@ -19,6 +19,7 @@ import re
 import secrets
 import tempfile
 import os
+import sys
 import socket
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs, unquote
@@ -171,8 +172,35 @@ def _create_private_file(path, content):
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel.LocalFree.argtypes = (ctypes.c_void_p,)
     kernel.LocalFree.restype = ctypes.c_void_p
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+    advapi.OpenProcessToken.restype = wintypes.BOOL
+    advapi.GetTokenInformation.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    )
+    advapi.GetTokenInformation.restype = wintypes.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR))
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    owner_prefix = ''
+    tok = wintypes.HANDLE()
+    if advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):
+        try:
+            needed = wintypes.DWORD()
+            advapi.GetTokenInformation(tok, 1, None, 0, ctypes.byref(needed))
+            if needed.value:
+                tok_buf = ctypes.create_string_buffer(needed.value)
+                if advapi.GetTokenInformation(tok, 1, tok_buf, needed.value, ctypes.byref(needed)):
+                    sid_ptr = ctypes.cast(tok_buf, ctypes.POINTER(ctypes.c_void_p))[0]
+                    sid_str = wintypes.LPWSTR()
+                    if advapi.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str)):
+                        try:
+                            owner_prefix = f'O:{sid_str.value}'
+                        finally:
+                            kernel.LocalFree(sid_str)
+        finally:
+            kernel.CloseHandle(tok)
     descriptor = ctypes.c_void_p()
-    if not convert('D:P(A;;FA;;;OW)', 1, ctypes.byref(descriptor), None):
+    if not convert(f'{owner_prefix}D:P(A;;FA;;;OW)', 1, ctypes.byref(descriptor), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
@@ -240,8 +268,104 @@ def _any_path_basename(raw):
 
 
 def _is_sensitive_bridge_filename(path_str):
-    base = _any_path_basename(path_str).lower()
-    return base.startswith(".ph4ntom_ida_bridge_token") or base == ".ph4ntom_ida_instances.json"
+    if not path_str:
+        return False
+    for part in str(path_str).replace("\\", "/").split("/"):
+        if not part:
+            continue
+        stem = part.split(":", 1)[0].rstrip(" .").lower()
+        if (
+            stem.startswith(".ph4ntom_ida_bridge_token")
+            or stem == ".ph4ntom_ida_instances.json"
+            or stem.startswith(".ph4ntom_ida_sessions")
+        ):
+            return True
+    return False
+
+
+_WIN32_RESERVED_STEMS = frozenset({
+    "con", "prn", "aux", "nul", "conin$", "conout$", "clock$",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
+def _has_ntfs_ads(path_str):
+    if os.name != "nt" or not path_str:
+        return False
+    raw = str(path_str).strip().replace("\\", "/")
+    if raw.startswith("//?/"):
+        raw = raw[4:]
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        raw = raw[2:]
+    return ":" in raw
+
+
+def _has_trailing_dots_or_spaces(path_str):
+    if not path_str:
+        return False
+    raw = str(path_str).replace("\\", "/")
+    if raw.startswith("//?/") or raw.startswith("//./"):
+        raw = raw[4:]
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        raw = raw[2:]
+    for part in raw.split("/"):
+        if not part or part in (".", ".."):
+            continue
+        if part[-1] in (" ", "."):
+            return True
+    return False
+
+
+def _has_win32_reserved_device_name(path_str):
+    if os.name != "nt" or not path_str:
+        return False
+    raw = str(path_str).strip().replace("\\", "/")
+    if raw.startswith("//?/") or raw.startswith("//./"):
+        raw = raw[4:]
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        raw = raw[2:]
+    for part in raw.split("/"):
+        if not part or part in (".", ".."):
+            continue
+        stem = part.split(":", 1)[0].rstrip(" .").split(".", 1)[0].lower()
+        if stem in _WIN32_RESERVED_STEMS:
+            return True
+    return False
+
+
+def _expand_win32_long_path(path_str):
+    if os.name != "nt" or not path_str:
+        return str(path_str) if path_str is not None else ""
+    raw = os.path.abspath(str(path_str))
+    cur = raw
+    tail_parts = []
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        tail_parts.append(os.path.basename(cur))
+        cur = parent
+    long_base = cur
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        get_long = kernel.GetLongPathNameW
+        get_long.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        get_long.restype = wintypes.DWORD
+        needed = get_long(cur, None, 0)
+        if needed:
+            buf = ctypes.create_unicode_buffer(needed)
+            written = get_long(cur, buf, needed)
+            if 0 < written < needed and buf.value:
+                long_base = buf.value
+    except Exception:
+        pass
+    for comp in reversed(tail_parts):
+        long_base = os.path.join(long_base, comp)
+    return long_base
 
 
 def _has_symlink_component(path_str):
@@ -260,11 +384,11 @@ def _has_symlink_component(path_str):
 
 
 def _path_within_roots(real_target, roots):
-    norm_target = os.path.normcase(os.path.realpath(real_target))
+    norm_target = os.path.normcase(_expand_win32_long_path(os.path.realpath(real_target)))
     for root in roots or ():
         if not root:
             continue
-        norm_root = os.path.normcase(os.path.realpath(root))
+        norm_root = os.path.normcase(_expand_win32_long_path(os.path.realpath(root)))
         try:
             if os.path.commonpath([norm_target, norm_root]) == norm_root:
                 return True
@@ -274,14 +398,39 @@ def _path_within_roots(real_target, roots):
 
 
 def _validate_trusted_file_path(raw_path, *, write=False, roots=None):
-    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path or len(raw_path) > 4096:
         raise ValueError("File path must be a non-empty string")
-    expanded = os.path.abspath(os.path.expanduser(raw_path.strip()))
-    if _is_sensitive_bridge_filename(expanded):
+    cleaned = raw_path.strip()
+    if _is_sensitive_bridge_filename(cleaned):
         raise PermissionError("Refusing to read or overwrite bridge credential/registry files")
-    if _has_symlink_component(expanded):
+    if _has_ntfs_ads(cleaned):
+        raise PermissionError("NTFS alternate data streams are not permitted for server-side file operations")
+    if _has_trailing_dots_or_spaces(cleaned):
+        raise ValueError("Trailing dots or spaces in path components are not permitted")
+    if _has_win32_reserved_device_name(cleaned):
+        raise ValueError("Windows reserved device names are not permitted")
+    if write and READ_ONLY:
+        raise PermissionError("Bridge is configured read-only")
+    effective_roots = (
+        tuple(roots)
+        if roots is not None
+        else (tuple(ALLOWED_EXPORT_ROOTS) if write else (tuple(ALLOWED_IMPORT_ROOTS) + tuple(ALLOWED_EXPORT_ROOTS)))
+    )
+    if not effective_roots:
+        raise PermissionError(
+            "Server-side file export is disabled by default. Export via the MCP/CLI client or set IDA_BRIDGE_ALLOWED_EXPORT_ROOTS."
+            if write
+            else "Server-side file import is disabled by default. Import via the MCP/CLI client or set IDA_BRIDGE_ALLOWED_IMPORT_ROOTS."
+        )
+    if cleaned.startswith(("\\\\", "//")) and not any(str(r).startswith(("\\\\", "//")) for r in effective_roots if r):
+        raise PermissionError("UNC network paths are not permitted for server-side file operations")
+    expanded = os.path.abspath(os.path.expanduser(cleaned))
+    long_expanded = _expand_win32_long_path(expanded)
+    if _is_sensitive_bridge_filename(expanded) or _is_sensitive_bridge_filename(long_expanded):
+        raise PermissionError("Refusing to read or overwrite bridge credential/registry files")
+    if _has_symlink_component(expanded) or _has_symlink_component(long_expanded):
         raise PermissionError("Symlink or junction paths are not permitted for server-side file operations")
-    real_target = os.path.realpath(expanded)
+    real_target = _expand_win32_long_path(os.path.realpath(long_expanded))
     if _is_sensitive_bridge_filename(real_target):
         raise PermissionError("Refusing to read or overwrite bridge credential/registry files")
     if write:
@@ -304,10 +453,16 @@ def _validate_trusted_file_path(raw_path, *, write=False, roots=None):
 
 
 def _require_condition_exec_allowed(condition):
-    if condition is not None and str(condition).strip() and not ALLOW_SCRIPT_EXECUTION:
+    if condition is None:
+        return None
+    if not isinstance(condition, str) or len(condition) > 4096 or "\x00" in condition:
+        raise ValueError("condition must be a string of at most 4096 characters without NUL bytes")
+    cleaned = condition.strip()
+    if cleaned and not ALLOW_SCRIPT_EXECUTION:
         raise PermissionError(
             "Conditional breakpoint expressions execute code in IDA and require IDA_BRIDGE_ALLOW_EXEC=1."
         )
+    return cleaned
 
 
 def _require_dbg_control_allowed():
@@ -341,7 +496,7 @@ def _run_synced(func, write):
         _sync_context.write = write
         try:
             result[0] = func()
-        except (ValueError, TypeError, KeyError, PermissionError) as exc:
+        except (ValueError, TypeError, KeyError, OverflowError, PermissionError) as exc:
             exc_holder[0] = exc
         except Exception as exc:
             tb = traceback.format_exc()
@@ -611,7 +766,7 @@ def _format_module_rva_inner(ea):
 def get_disasm(ea, end_ea=None, count=None):
     """Get disassembly listing for function at ea, or an address range if end_ea/count is given."""
     if end_ea is not None or count is not None:
-        return get_disasm_range(ea, end_ea=end_ea, count=count or 200)
+        return get_disasm_range(ea, end_ea=end_ea, count=200 if count is None else count)
     def _inner():
         f = ida_funcs.get_func(ea)
         if not f:
@@ -844,6 +999,43 @@ def get_segments():
         return {"segments": segs, "count": len(segs)}
     return safe_read(_inner)
 
+def _is_bad_type_size(sz):
+    bad_sz = getattr(ida_typeinf, "BADSIZE", (1 << 64) - 1)
+    return not isinstance(sz, int) or sz < 0 or sz == bad_sz or sz >= (1 << 62)
+
+
+def _safe_tinfo_size(tif, default=None):
+    sz = tif.get_size()
+    return default if _is_bad_type_size(sz) else sz
+
+
+def _safe_udm_byte_size(bit_size, default=None):
+    return default if _is_bad_type_size(bit_size) else (bit_size // 8)
+
+
+def _is_empty_udt_tinfo(tif):
+    if callable(getattr(tif, "is_empty_udt", None)):
+        try:
+            return bool(tif.is_empty_udt())
+        except Exception:
+            pass
+    if callable(getattr(tif, "get_udt_nmembers", None)):
+        try:
+            n = tif.get_udt_nmembers()
+            if isinstance(n, int) and n >= 0:
+                return n == 0
+        except Exception:
+            pass
+    if callable(getattr(ida_typeinf, "udt_type_data_t", None)) and callable(getattr(tif, "get_udt_details", None)):
+        try:
+            udt = ida_typeinf.udt_type_data_t()
+            if tif.get_udt_details(udt):
+                return len(udt) == 0
+        except Exception:
+            pass
+    return False
+
+
 def get_structs():
     """Get all defined structures."""
     def _inner():
@@ -857,7 +1049,7 @@ def get_structs():
                 structs.append({
                     "id": ordinal,
                     "name": ida_typeinf.get_numbered_type_name(til, ordinal),
-                    "size": tif.get_size(),
+                    "size": _safe_tinfo_size(tif, None),
                     "is_union": tif.is_union(),
                 })
         return {"structs": structs, "count": len(structs)}
@@ -865,6 +1057,10 @@ def get_structs():
 
 def get_struct_details(name_or_id):
     """Get struct members with offsets and types."""
+    if isinstance(name_or_id, str):
+        name_or_id = _text_arg(name_or_id, 'name', 256)
+    else:
+        name_or_id = bounded_int(name_or_id, 'id', 1, 2 ** 31 - 1)
     def _inner():
         til = ida_typeinf.get_idati()
         tif = ida_typeinf.tinfo_t()
@@ -877,7 +1073,7 @@ def get_struct_details(name_or_id):
         if not found or not (tif.is_struct() or tif.is_union()):
             return {"error": f"Structure not found: {name_or_id}"}
         sname = tif.get_type_name() or str(name_or_id)
-        ssize = tif.get_size()
+        ssize = _safe_tinfo_size(tif, None)
         members = []
         udt = ida_typeinf.udt_type_data_t()
         if tif.get_udt_details(udt):
@@ -887,7 +1083,7 @@ def get_struct_details(name_or_id):
                     "name": member.name,
                     "offset": hex(moff),
                     "offset_dec": moff,
-                    "size": member.size // 8,
+                    "size": _safe_udm_byte_size(member.size, None),
                     "type": str(member.type),
                 })
         return {"name": sname, "id": sid, "size": ssize, "members": members, "count": len(members)}
@@ -907,7 +1103,7 @@ def get_enums():
             enums.append({
                 "id": ordinal,
                 "name": ida_typeinf.get_numbered_type_name(til, ordinal),
-                "width": tif.get_size(),
+                "width": _safe_tinfo_size(tif, None),
                 "count": count,
             })
         return {"enums": enums, "count": len(enums)}
@@ -915,6 +1111,10 @@ def get_enums():
 
 def get_enum_details(name_or_id):
     """Get enum members with values."""
+    if isinstance(name_or_id, str):
+        name_or_id = _text_arg(name_or_id, 'name', 256)
+    else:
+        name_or_id = bounded_int(name_or_id, 'id', 1, 2 ** 31 - 1)
     def _inner():
         til = ida_typeinf.get_idati()
         tif = ida_typeinf.tinfo_t()
@@ -941,6 +1141,7 @@ def get_enum_details(name_or_id):
 
 def find_func_by_name(name):
     """Find function by name (exact or partial match)."""
+    name = _text_arg(name, 'name', 1024)
     def _inner():
         results = []
         for ea in idautils.Functions():
@@ -950,8 +1151,25 @@ def find_func_by_name(name):
         return {"results": results, "count": len(results)}
     return safe_read(_inner)
 
+_HEX_PATTERN_TOKEN_RE = re.compile(r'^(?:\?|\?\?|(?:[0-9a-fA-F]{2})+)$')
+
 def search_bytes(pattern, start_ea=None, max_results=50):
     """Search for byte pattern. Pattern format: 'E8 ?? ?? ?? ?? 48 8B' where ?? = wildcard."""
+    pattern = _text_arg(pattern, 'pattern', 2048)
+    max_results = bounded_int(max_results, 'max_results', 1, 10000)
+    tokens = pattern.split()
+    if not tokens or not all(_HEX_PATTERN_TOKEN_RE.fullmatch(tok) for tok in tokens):
+        raise ValueError("pattern must consist of hexadecimal bytes (e.g. '48 8B') and '?' / '??' wildcards")
+    norm_bytes = []
+    for tok in tokens:
+        if tok in ('?', '??'):
+            norm_bytes.append('?')
+        else:
+            for idx in range(0, len(tok), 2):
+                norm_bytes.append(tok[idx:idx + 2].upper())
+    if not norm_bytes or len(norm_bytes) > 512:
+        raise ValueError("pattern must consist of 1 to 512 hexadecimal bytes and '?' / '??' wildcards")
+    ida_pattern = ' '.join(norm_bytes)
     def _inner():
         try:
             import ida_ida
@@ -960,8 +1178,6 @@ def search_bytes(pattern, start_ea=None, max_results=50):
         s_ea = start_ea if start_ea else (ida_ida.inf_get_min_ea() if hasattr(ida_ida, 'inf_get_min_ea') else 0)
         max_ea = ida_ida.inf_get_max_ea() if hasattr(ida_ida, 'inf_get_max_ea') else 0xFFFFFFFF
         results = []
-        # Convert pattern: "E8 ?? ?? ?? ??" -> IDA binary search format
-        ida_pattern = pattern.replace('??', '?').replace('  ', ' ')
         current = s_ea
         for _ in range(max_results):
             if hasattr(ida_bytes, 'find_bytes'):
@@ -1035,6 +1251,18 @@ def get_names(filter_str=None, max_count=1000, offset=0, limit=None, start_ea=No
     return safe_read(_inner)
 
 
+_C_CPP_RESERVED_IDENTS = frozenset({
+    "auto", "bool", "break", "case", "catch", "char", "class", "const", "constexpr", "continue",
+    "default", "delete", "do", "double", "dynamic_cast", "else", "enum", "explicit", "export",
+    "extern", "false", "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable",
+    "namespace", "new", "noexcept", "nullptr", "operator", "private", "protected", "public",
+    "register", "reinterpret_cast", "return", "short", "signed", "sizeof", "static",
+    "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+    "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "wchar_t", "while",
+})
+
+
 def _format_vtable_member_from_proto(proto_str, field_name):
     """Convert an IDA function prototype string into a valid C function pointer field, or None."""
     if not proto_str or not isinstance(proto_str, str):
@@ -1049,7 +1277,7 @@ def _format_vtable_member_from_proto(proto_str, field_name):
     if not m:
         return None
     ret_type = re.sub(r'\s+', ' ', m.group(1)).strip()
-    args_str = re.sub(r'\s+', ' ', m.group(2)).strip() or "void *this"
+    args_str = re.sub(r'\bthis\b', 'self', re.sub(r'\s+', ' ', m.group(2)).strip()) or "void *self"
     if not ret_type or any(tok in ret_type for tok in ('::', '<', '>')) or any(tok in args_str for tok in ('::', '<', '>')):
         return None
     return f"    {ret_type} (*{field_name})({args_str});"
@@ -1126,12 +1354,17 @@ def get_vtable(ea, max_entries=256):
 
 def create_vtable_struct_api(ea, struct_name=None, max_entries=256, name=None):
     """Create or update a C structure with typed function pointer members for a vtable at `ea`."""
+    if name is not None and not isinstance(name, str):
+        raise ValueError("name must be a string")
+    if struct_name is not None and not isinstance(struct_name, str):
+        raise ValueError("struct_name must be a string")
+    max_entries = bounded_int(max_entries, 'max_entries', 1, 4096)
     vt = get_vtable(ea, max_entries=max_entries)
     entries = vt.get("entries", [])
     if not entries:
         return {"success": False, "error": f"No valid vtable entries found at {hex(ea)}"}
     sname = (name or struct_name or "").strip() or f"VTable_{ea:X}"
-    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', sname):
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', sname) or sname in _C_CPP_RESERVED_IDENTS:
         raise ValueError("Invalid struct name")
     typed_fields = []
     generic_fields = []
@@ -1141,12 +1374,12 @@ def create_vtable_struct_api(ea, struct_name=None, max_entries=256, name=None):
         idx = entry["index"]
         raw_name = entry.get("name") or f"vfunc_{idx}"
         clean = re.sub(r'[^A-Za-z0-9_]', '_', raw_name).strip('_') or f"vfunc_{idx}"
-        if clean[0].isdigit():
+        if clean[0].isdigit() or clean in _C_CPP_RESERVED_IDENTS:
             clean = "fn_" + clean
         if clean in seen_field_names:
             clean = f"{clean}_{idx}"
         seen_field_names.add(clean)
-        generic_decl = f"    void *(*{clean})(void *this);"
+        generic_decl = f"    void *(*{clean})(void *self);"
         typed_decl = _format_vtable_member_from_proto(entry.get("prototype"), clean)
         if typed_decl:
             has_custom_proto = True
@@ -1243,7 +1476,10 @@ def wait_for_analysis():
 
 def set_color(ea, color_rgb):
     """Set background color of an address (RGB as int, e.g. 0x00FF00 for green)."""
+    color_rgb = bounded_int(color_rgb, 'color', 0, 0xFFFFFFFF)
     def _inner():
+        if callable(getattr(ida_bytes, "is_mapped", None)) and not ida_bytes.is_mapped(ea):
+            raise ValueError(f"Address {hex(ea)} is not mapped")
         idc.set_color(ea, idc.CIC_ITEM, color_rgb)
         return {"success": True, "ea": hex(ea), "color": hex(color_rgb)}
     return safe_write(_inner)
@@ -1265,8 +1501,30 @@ def delete_function(ea):
         return {"success": ok, "ea": hex(ea)}
     return safe_write(_inner)
 
+_C_IDENT_RE = re.compile(r'^[A-Za-z_$][A-Za-z0-9_$]*$')
+
+
+def _ident_arg(value, name, max_len=256, *, c_strict=False, forbid_reserved=False):
+    if not isinstance(value, str) or not value or len(value) > max_len or "\x00" in value:
+        raise ValueError(f"{name} must be a non-empty identifier of at most {max_len} characters")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{name} must not contain whitespace or control characters")
+    if c_strict and not _C_IDENT_RE.fullmatch(value):
+        raise ValueError(f"{name} must be a valid C identifier")
+    if forbid_reserved and value in _C_CPP_RESERVED_IDENTS:
+        raise ValueError(f"{name} cannot use reserved C/C++ keyword '{value}'")
+    return value
+
+
 def add_struct_member_api(struct_name, member_name, offset, size, type_str=None):
     """Add a member to an existing structure."""
+    struct_name = _ident_arg(struct_name, 'struct', 256)
+    member_name = _ident_arg(member_name, 'member', 256, c_strict=True, forbid_reserved=True)
+    if type_str is not None:
+        if not isinstance(type_str, str) or "\x00" in type_str:
+            raise ValueError("type must be a string without NUL bytes")
+        if type_str != "":
+            type_str = _c_decl_arg(type_str, "type")
     size = bounded_int(size, 'size', 1, MAX_TRANSFER)
     offset = bounded_int(offset, 'offset', -1, MAX_TRANSFER)
     def _inner():
@@ -1278,7 +1536,7 @@ def add_struct_member_api(struct_name, member_name, offset, size, type_str=None)
             ida_typeinf.parse_decl(member_type, None, type_str.rstrip(';') + ';', ida_typeinf.PT_TYP | ida_typeinf.PT_SIL)
             if member_type.empty():
                 return {"error": f"Cannot parse member type: {type_str}"}
-            if member_type.get_size() != size:
+            if _safe_tinfo_size(member_type, None) != size:
                 return {"error": "Member type size does not match the requested size"}
         else:
             member_type = ida_typeinf.tinfo_t({1: ida_typeinf.BTF_UINT8, 2: ida_typeinf.BTF_UINT16,
@@ -1287,17 +1545,31 @@ def add_struct_member_api(struct_name, member_name, offset, size, type_str=None)
                 element = ida_typeinf.tinfo_t(member_type)
                 if not member_type.create_array(element, size):
                     return {"error": "Cannot create member array type"}
-        actual_offset = (0 if tif.is_union() else tif.get_size()) if offset == -1 else offset
+        if offset == -1:
+            if tif.is_union() or _is_empty_udt_tinfo(tif):
+                actual_offset = 0
+            else:
+                cur_sz = _safe_tinfo_size(tif, 0)
+                actual_offset = 0 if cur_sz >= MAX_TRANSFER else cur_sz
+        else:
+            actual_offset = offset
         tif.add_udm(member_name, member_type, actual_offset * 8)
         members = get_struct_details(struct_name).get('members', [])
         ok = any(m['name'] == member_name and m['offset_dec'] == actual_offset and m['size'] == size for m in members)
         return {"success": ok, "struct": struct_name, "member": member_name, "offset": hex(actual_offset)}
     return safe_write(_inner)
 
+def _comment_arg(value, name="comment", max_len=65536):
+    if not isinstance(value, str) or len(value) > max_len or "\x00" in value:
+        raise ValueError(f"{name} must be a string of at most {max_len} characters without NUL bytes")
+    return value
+
+
 def create_enum_api(name, width=4):
     """Create a new enum."""
+    name = _ident_arg(name, 'name', 256, c_strict=True, forbid_reserved=True)
+    width_checked = bounded_int(width, 'width', 1, 8)
     def _inner():
-        width_checked = bounded_int(width, 'width', 1, 8)
         if width_checked not in (1, 2, 4, 8):
             return {"error": "Enum width must be 1, 2, 4 or 8 bytes"}
         if idc.get_enum(name) != idc.BADADDR:
@@ -1314,10 +1586,19 @@ def create_enum_api(name, width=4):
 
 def add_enum_member_api(enum_name, member_name, value):
     """Add a member to an existing enum."""
+    enum_name = _ident_arg(enum_name, 'enum', 256)
+    member_name = _ident_arg(member_name, 'member', 256, c_strict=True, forbid_reserved=True)
+    value = bounded_int(value, 'value', -(1 << 63), (1 << 64) - 1)
     def _inner():
         eid = idc.get_enum(enum_name)
         if eid == idc.BADADDR:
             return {"error": f"Enum '{enum_name}' not found"}
+        if callable(getattr(idc, "get_enum_width", None)):
+            width = idc.get_enum_width(eid)
+            if isinstance(width, int) and width in (1, 2, 4, 8):
+                bits = 8 * width
+                if not (-(1 << (bits - 1)) <= value < (1 << bits)):
+                    raise ValueError(f"Value {value} does not fit in {width}-byte enum '{enum_name}'")
         err = idc.add_enum_member(eid, member_name, value)
         if err != 0:
             return {"error": f"Failed to add member (error code {err})"}
@@ -1328,18 +1609,34 @@ def add_enum_member_api(enum_name, member_name, value):
 
 def rename_function(ea, new_name):
     """Rename function at ea."""
+    new_name = _ident_arg(new_name, 'name', 1024, forbid_reserved=True)
     def _inner():
         func = ida_funcs.get_func(ea)
         if not func or func.start_ea != ea:
             return {"error": "Address must be a function start"}
+        if callable(getattr(ida_name, "validate_name", None)) and hasattr(ida_name, "VNT_IDENT"):
+            if ida_name.validate_name(new_name, ida_name.VNT_IDENT) != new_name:
+                raise ValueError("Invalid IDA function name")
+        if callable(getattr(ida_name, "get_name_ea", None)):
+            owner = ida_name.get_name_ea(ida_idaapi.BADADDR, new_name)
+            if isinstance(owner, int) and owner not in (ida_idaapi.BADADDR, ea):
+                return {"success": False, "error": f"Name '{new_name}' already exists"}
         ok = ida_name.set_name(ea, new_name, ida_name.SN_NOWARN)
         ok = bool(ok) and ida_name.get_name(ea) == new_name
+        if ok:
+            _mark_func_cfunc_dirty_inner(ea)
         return {"success": ok, "ea": hex(ea), "new_name": new_name}
     return safe_write(_inner)
 
 def set_function_comment(ea, comment, repeatable=True):
     """Set comment on function."""
+    comment = _comment_arg(comment, "comment")
+    repeatable = _req_bool(repeatable, "repeatable")
     def _inner():
+        if callable(getattr(ida_funcs, "get_func", None)):
+            func = ida_funcs.get_func(ea)
+            if not func or func.start_ea != ea:
+                return {"error": "Address must be a function start"}
         ok = idc.set_func_cmt(ea, comment, repeatable)
         ok = bool(ok) and (idc.get_func_cmt(ea, repeatable) or "") == comment
         return {"success": ok, "ea": hex(ea), "comment": comment}
@@ -1347,7 +1644,11 @@ def set_function_comment(ea, comment, repeatable=True):
 
 def set_address_comment(ea, comment, repeatable=False):
     """Set inline comment at address."""
+    comment = _comment_arg(comment, "comment")
+    repeatable = _req_bool(repeatable, "repeatable")
     def _inner():
+        if callable(getattr(ida_bytes, "is_mapped", None)) and not ida_bytes.is_mapped(ea):
+            raise ValueError(f"Address {hex(ea)} is not mapped")
         ok = idc.set_cmt(ea, comment, repeatable)
         ok = bool(ok) and (idc.get_cmt(ea, repeatable) or "") == comment
         return {"success": ok, "ea": hex(ea), "comment": comment}
@@ -1355,6 +1656,8 @@ def set_address_comment(ea, comment, repeatable=False):
 
 def rename_local_var(func_ea, old_name, new_name):
     """Rename a local variable in a decompiled function."""
+    old_name = _ident_arg(old_name, 'old', 256)
+    new_name = _ident_arg(new_name, 'new', 256, c_strict=True, forbid_reserved=True)
     if not HAS_HEXRAYS:
         return {"error": "Hex-Rays decompiler is not available"}
     def _inner():
@@ -1376,14 +1679,49 @@ def rename_local_var(func_ea, old_name, new_name):
         return {"success": ok, "ea": hex(func_ea), "old": old_name, "new": new_name}
     return safe_write(_inner)
 
+def _c_decl_arg(value, name="declaration"):
+    if not isinstance(value, str) or "\x00" in value or len(value) > 65536 or not value.strip(" \t\r\n;"):
+        raise ValueError(f"{name} must be a non-empty C declaration")
+    return value
+
+
+def _parse_decls_rollback_on_error_inner(c_decl, flags):
+    til = None
+    existing_ords = None
+    if (
+        callable(getattr(ida_typeinf, "get_idati", None))
+        and callable(getattr(ida_typeinf, "get_ordinal_limit", None))
+        and callable(getattr(ida_typeinf, "get_numbered_type_name", None))
+        and callable(getattr(ida_typeinf, "del_numbered_type", None))
+    ):
+        try:
+            til = ida_typeinf.get_idati()
+            old_limit = ida_typeinf.get_ordinal_limit(til)
+            existing_ords = {o for o in range(1, old_limit) if ida_typeinf.get_numbered_type_name(til, o)}
+        except Exception:
+            til, existing_ords = None, None
+    count = idc.parse_decls(c_decl, flags | getattr(idc, "PT_SIL", getattr(ida_typeinf, "PT_SIL", 0)))
+    if count != 0 and til is not None and existing_ords is not None:
+        try:
+            new_limit = ida_typeinf.get_ordinal_limit(til)
+            for ord_i in range(1, new_limit):
+                if ord_i not in existing_ords and ida_typeinf.get_numbered_type_name(til, ord_i):
+                    ida_typeinf.del_numbered_type(til, ord_i)
+        except Exception:
+            pass
+    return count
+
+
 def create_struct(c_definition, replace=False):
     """Create a structure from C syntax."""
+    c_definition = _c_decl_arg(c_definition, "definition")
+    replace = _req_bool(replace, "replace")
     def _inner():
         try:
             flags = getattr(idc, 'PT_TYP', 1)
             if replace:
                 flags |= getattr(idc, 'PT_REPLACE', 0x80)
-            count = idc.parse_decls(c_definition, flags)
+            count = _parse_decls_rollback_on_error_inner(c_definition, flags)
         except Exception as e:
             return {"error": f"Parse error: {str(e)}", "input": c_definition}
         if count != 0:
@@ -1393,7 +1731,12 @@ def create_struct(c_definition, replace=False):
 
 def set_func_type(ea, type_str):
     """Apply type/prototype to a function."""
+    type_str = _c_decl_arg(type_str, "type")
     def _inner():
+        if callable(getattr(ida_funcs, "get_func", None)):
+            func = ida_funcs.get_func(ea)
+            if not func or func.start_ea != ea:
+                return {"error": "Address must be a function start", "ea": hex(ea)}
         result = idc.SetType(ea, type_str)
         if result:
             if HAS_HEXRAYS:
@@ -1447,14 +1790,18 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
                     value = mut.get(field)
                     if not isinstance(value, str) or len(value) > 65536 or "\x00" in value:
                         raise ValueError("Invalid string field: " + field)
-                    if field != "comment" and not value:
+                    if field != "comment" and not value.strip():
                         raise ValueError("Empty field: " + field)
+                    if field in ("type", "definition") and not value.strip(" \t\r\n;"):
+                        raise ValueError(field + " must be a non-empty C declaration")
                 item = dict(mut)
                 if op != "create-struct":
                     ea_raw = mut.get("ea")
                     if isinstance(ea_raw, bool) or not isinstance(ea_raw, (str, int)):
                         raise ValueError("ea must be a hexadecimal or symbolic address string")
                     if isinstance(ea_raw, str):
+                        if "\x00" in ea_raw:
+                            raise ValueError("ea must not contain NUL bytes")
                         ea_str_clean = ea_raw.strip()
                         if not ea_str_clean or len(ea_str_clean) > 256:
                             raise ValueError("ea must be a non-empty address string")
@@ -1473,15 +1820,18 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
                     if type(item["repeatable"]) is not bool:
                         raise ValueError("repeatable must be boolean")
                 if op == "rename-func":
-                    name = item["name"]
+                    name = _ident_arg(item["name"], "name", 1024, forbid_reserved=True)
                     if ida_name.validate_name(name, ida_name.VNT_IDENT) != name:
                         raise ValueError("Invalid IDA name")
                     owner = ida_name.get_name_ea(ida_idaapi.BADADDR, name)
                     if owner not in (ida_idaapi.BADADDR, item["ea"]) or name in planned_names:
                         raise ValueError("Name already exists or is repeated in the batch")
                     planned_names.add(name)
-                if op == "rename-var" and not HAS_HEXRAYS:
-                    raise ValueError("Hex-Rays is not available")
+                if op == "rename-var":
+                    _ident_arg(item["old"], "old", 256)
+                    _ident_arg(item["new"], "new", 256, c_strict=True, forbid_reserved=True)
+                    if not HAS_HEXRAYS:
+                        raise ValueError("Hex-Rays is not available")
                 if op in _BATCH_PATCH_OPS:
                     item["new_bytes"] = _prepare_batch_patch_inner(item)
                     new_end = item["ea"] + len(item["new_bytes"]) // 2
@@ -1498,6 +1848,11 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
                     "plan": [dict(item, ea=hex(item["ea"])) if "ea" in item else item for item in prepared],
                     "limitations": "Preview checks shape, addresses and names; it does not parse types or modify IDB. Execution revalidates."}
 
+        global _BATCH_UNDO_SEQ
+        _BATCH_UNDO_SEQ += 1
+        first_ea = next((it["ea"] for it in prepared if isinstance(it.get("ea"), int)), 0)
+        batch_label = f"ph4ntom: batch #{_BATCH_UNDO_SEQ} @ {hex(first_ea)}"
+        batch_undo_created = _create_undo_point_inner("batch", first_ea, label=batch_label)
         results, undo = [], []
         for i, item in enumerate(prepared):
             op, ea = item["op"], item.get("ea")
@@ -1526,12 +1881,19 @@ def execute_batch(mutations, dry_run=False, mode="rollback"):
                 results.append(result)
             except Exception as exc:
                 rollback = _do_rollback(undo) if mode == "rollback" else []
+                rb_complete = all(entry["success"] for entry in rollback) if undo else False
+                if mode == "rollback" and (rb_complete or not undo):
+                    _unwind_batch_undo_point_inner(
+                        batch_undo_created,
+                        batch_label,
+                        bool(results) or any(entry.get("changed") for entry in rollback),
+                    )
                 return {"status": "error", "success": False, "phase": "execution", "mode": mode,
                         "failed_at": i, "error": str(exc), "completed_before_error": results,
                         "rollback_attempted": bool(undo), "rollback": rollback,
                         "rolled_back": sum(entry["success"] for entry in rollback),
-                        "rollback_complete": all(entry["success"] for entry in rollback) if undo else False,
-                        "state": "restored_values" if undo and all(entry["success"] for entry in rollback) else "inspect_required"}
+                        "rollback_complete": rb_complete,
+                        "state": "restored_values" if undo and rb_complete else "inspect_required"}
         return {"status": "ok", "success": True, "mode": mode, "results": results, "count": len(results)}
 
     return (safe_read if dry_run else safe_write)(_inner)
@@ -1560,8 +1922,17 @@ def _do_rollback(actions):
                     ok = value is not None
                     if ok:
                         ida_bytes.patch_bytes(item["ea"], value)
-                        if item["op"] == "patch-asm" and ida_bytes.is_code(ida_bytes.get_flags(item["ea"])):
+                        redecode_plan = item.get("redecode_span")
+                        if redecode_plan is not None:
+                            _redecode_patch_inner(
+                                *redecode_plan,
+                                extra_cmts=item.get("saved_cmts"),
+                                func_snap=item.get("saved_func_meta"),
+                            )
+                        elif item["op"] == "patch-asm" and ida_bytes.is_code(ida_bytes.get_flags(item["ea"])):
                             _redecode_patch_inner(item["ea"], len(value))
+                        else:
+                            _mark_func_cfunc_dirty_inner(item["ea"])
                 elif item["op"] == "rename-func":
                     ok = ida_name.set_name(item["ea"], value, ida_name.SN_NOWARN)
                 else:
@@ -1726,6 +2097,8 @@ def get_comment_at(ea):
 
 def search_text_in_disasm(text, max_results=50):
     """Search for text in disassembly listings."""
+    text = _text_arg(text, 'text', 1024)
+    max_results = bounded_int(max_results, 'max_results', 1, 10000)
     def _inner():
         import ida_ida, ida_search
         min_ea = ida_ida.inf_get_min_ea() if hasattr(ida_ida, 'inf_get_min_ea') else 0
@@ -1789,7 +2162,7 @@ def get_stack_vars(ea):
                     "name": member.name,
                     "offset": hex(moff),
                     "offset_dec": moff,
-                    "size": member.size // 8,
+                    "size": _safe_udm_byte_size(member.size, None),
                     "type": str(member.type),
                 })
         return {"ea": hex(ea), "name": ida_funcs.get_func_name(ea), "stack_vars": svars, "count": len(svars)}
@@ -1861,20 +2234,46 @@ def get_function_gaps():
 
 def patch_bytes_at(ea, hex_bytes):
     """Patch bytes at address. hex_bytes: '90 90 90' or '909090'."""
+    if not isinstance(hex_bytes, str):
+        raise ValueError("bytes must be a hex string")
     data = bytes.fromhex(hex_bytes)
     bounded_int(len(data), 'patch size', 1, MAX_TRANSFER)
     def _inner():
+        _ensure_within_single_segment_inner(ea, len(data))
         if ida_bytes.get_bytes(ea, len(data)) is None:
             return {'success': False, 'error': 'Patch range must contain initialized bytes'}
+        redecode_plan = _plan_byte_redecode_inner(ea, len(data))
         _create_undo_point_inner("patch_bytes", ea)
         ida_bytes.patch_bytes(ea, data)
         ok = ida_bytes.get_bytes(ea, len(data)) == data
+        if ok:
+            if redecode_plan is not None:
+                _redecode_patch_inner(*redecode_plan)
+            else:
+                _mark_func_cfunc_dirty_inner(ea)
         return {"success": ok, "ea": hex(ea), "size": len(data), "patched": hex_bytes}
     return safe_write(_inner)
 
+def _ensure_within_single_segment_inner(ea, span):
+    check_len = max(int(span), 1)
+    if callable(getattr(ida_segment, "getseg", None)):
+        seg = ida_segment.getseg(ea)
+        if seg is None:
+            raise ValueError(f"Address {hex(ea)} is not inside any segment")
+        seg_end = getattr(seg, "end_ea", None)
+        if isinstance(seg_end, int) and ea + check_len > seg_end:
+            raise ValueError(
+                f"Range ({check_len} byte(s) at {hex(ea)}) crosses segment end ({hex(seg_end)})"
+            )
+
+
 def make_code_at(ea, size=0):
     """Convert bytes to code at address."""
+    size = bounded_int(size, 'size', 0, MAX_TRANSFER)
     def _inner():
+        _ensure_within_single_segment_inner(ea, size)
+        if callable(getattr(ida_bytes, "is_loaded", None)) and not ida_bytes.is_loaded(ea):
+            raise ValueError(f"Address {hex(ea)} has no loaded bytes")
         if size > 0:
             idc.del_items(ea, 0, size)
         ok = idc.create_insn(ea)
@@ -1883,7 +2282,11 @@ def make_code_at(ea, size=0):
 
 def make_data_at(ea, size, dtype=None):
     """Convert to data at address."""
+    size = bounded_int(size, 'size', 1, MAX_TRANSFER)
     def _inner():
+        _ensure_within_single_segment_inner(ea, size)
+        if callable(getattr(ida_bytes, "is_mapped", None)) and not ida_bytes.is_mapped(ea):
+            raise ValueError(f"Address {hex(ea)} is not mapped")
         flag = ida_bytes.FF_BYTE
         if size == 2: flag = ida_bytes.FF_WORD
         elif size == 4: flag = ida_bytes.FF_DWORD
@@ -1895,25 +2298,53 @@ def make_data_at(ea, size, dtype=None):
 
 def undefine_range(ea, size):
     """Undefine bytes at address range."""
+    size = bounded_int(size, 'size', 1, MAX_TRANSFER)
     def _inner():
+        _ensure_within_single_segment_inner(ea, size)
         idc.del_items(ea, 0, size)
         return {"success": True, "ea": hex(ea), "size": size}
     return safe_write(_inner)
 
 def set_name_at(ea, name):
     """Set name at any address (not just functions)."""
+    if not isinstance(name, str) or len(name) > 1024 or "\x00" in name:
+        raise ValueError("name must be a string of at most 1024 characters without NUL bytes")
+    if name != "":
+        name = _ident_arg(name, "name", 1024, forbid_reserved=True)
     def _inner():
-        ok = ida_name.set_name(ea, name, ida_name.SN_NOWARN) and ida_name.get_name(ea) == name
+        if callable(getattr(ida_bytes, "is_mapped", None)) and not ida_bytes.is_mapped(ea):
+            raise ValueError(f"Address {hex(ea)} is not mapped")
+        if name != "":
+            if callable(getattr(ida_name, "validate_name", None)) and hasattr(ida_name, "VNT_IDENT"):
+                if ida_name.validate_name(name, ida_name.VNT_IDENT) != name:
+                    raise ValueError("Invalid IDA symbol name")
+            if callable(getattr(ida_name, "get_name_ea", None)):
+                owner = ida_name.get_name_ea(ida_idaapi.BADADDR, name)
+                if isinstance(owner, int) and owner not in (ida_idaapi.BADADDR, ea):
+                    raise ValueError(f"Name '{name}' already exists")
+        ok = bool(ida_name.set_name(ea, name, ida_name.SN_NOWARN))
+        if ok:
+            if name == "":
+                if hasattr(ida_bytes, "has_user_name") and hasattr(ida_bytes, "get_flags"):
+                    ok = not bool(ida_bytes.has_user_name(ida_bytes.get_flags(ea)))
+            else:
+                ok = ida_name.get_name(ea) == name
+        if ok:
+            _mark_func_cfunc_dirty_inner(ea)
         return {"success": ok, "ea": hex(ea), "name": name}
     return safe_write(_inner)
 
 def apply_struct_at(ea, struct_name):
     """Apply structure type at address."""
+    struct_name = _text_arg(struct_name, 'struct', 256)
     def _inner():
         sid = idc.get_struc_id(struct_name)
         if sid == idc.BADADDR:
             return {"error": f"Structure '{struct_name}' not found"}
         size = idc.get_struc_size(sid)
+        if _is_bad_type_size(size) or size <= 0:
+            return {"error": f"Structure '{struct_name}' has no defined size"}
+        _ensure_within_single_segment_inner(ea, size)
         idc.del_items(ea, 0, size)
         ok = idc.create_struct(ea, size, struct_name)
         return {"success": ok, "ea": hex(ea), "struct": struct_name, "size": size}
@@ -1921,6 +2352,7 @@ def apply_struct_at(ea, struct_name):
 
 def delete_struct_api(name):
     """Delete a structure."""
+    name = _text_arg(name, 'name', 256)
     def _inner():
         tif = ida_typeinf.tinfo_t()
         if not tif.get_named_type(ida_typeinf.get_idati(), name) or not (tif.is_struct() or tif.is_union()):
@@ -1930,6 +2362,7 @@ def delete_struct_api(name):
 
 def delete_enum_api(name):
     """Delete an enum."""
+    name = _text_arg(name, 'name', 256)
     def _inner():
         eid = idc.get_enum(name)
         if eid == idc.BADADDR:
@@ -1940,23 +2373,37 @@ def delete_enum_api(name):
 
 def add_bookmark_api(ea, description, slot=-1):
     """Add a bookmark."""
+    if description is None:
+        description = ""
+    if not isinstance(description, str) or len(description) > 1024 or "\x00" in description:
+        raise ValueError("description must be a string of at most 1024 characters without NUL bytes")
+    slot = bounded_int(slot, 'slot', -1, 1023)
     def _inner():
+        if callable(getattr(ida_bytes, "is_mapped", None)) and not ida_bytes.is_mapped(ea):
+            raise ValueError(f"Address {hex(ea)} is not mapped")
+        desc = description.strip() or f"Bookmark {hex(ea)}"
         if slot < 0:
             # Find first free slot
             for s in range(1024):
                 if idc.get_bookmark(s) is None or idc.get_bookmark(s) == idc.BADADDR:
-                    idc.put_bookmark(ea, 0, 0, 0, s, description)
-                    return {"success": True, "ea": hex(ea), "slot": s, "description": description}
+                    idc.put_bookmark(ea, 0, 0, 0, s, desc)
+                    return {"success": True, "ea": hex(ea), "slot": s, "description": desc}
             return {"error": "No free bookmark slots"}
-        idc.put_bookmark(ea, 0, 0, 0, slot, description)
-        return {"success": True, "ea": hex(ea), "slot": slot, "description": description}
+        idc.put_bookmark(ea, 0, 0, 0, slot, desc)
+        return {"success": True, "ea": hex(ea), "slot": slot, "description": desc}
     return safe_write(_inner)
 
 def delete_bookmark_api(slot):
     """Delete a bookmark."""
+    slot = bounded_int(slot, 'slot', 0, 1023)
     def _inner():
-        idc.put_bookmark(0, 0, 0, 0, slot, "")
-        return {"success": True, "slot": slot}
+        bad = getattr(idc, "BADADDR", ida_idaapi.BADADDR)
+        if callable(getattr(idc, "get_bookmark", None)):
+            existing = idc.get_bookmark(slot)
+            if existing is None or existing == bad:
+                return {"success": True, "slot": slot, "deleted": False}
+        idc.put_bookmark(bad, 0, 0, 0, slot, None)
+        return {"success": True, "slot": slot, "deleted": True}
     return safe_write(_inner)
 
 def import_c_header(filepath):
@@ -1966,12 +2413,16 @@ def import_c_header(filepath):
         if not os.path.isfile(abs_path):
             return {"success": False, "error": "Header file not found"}
         flags = getattr(idc, "PT_FILE", 0x00010000) | getattr(idc, "PT_TYP", 0x0002)
-        errors = idc.parse_decls(abs_path, flags)
+        errors = _parse_decls_rollback_on_error_inner(abs_path, flags)
         return {"success": errors == 0, "parse_errors": errors, "file": os.path.basename(abs_path)}
     return safe_write(_inner)
 
 def reanalyze_range(start_ea, end_ea):
     """Force reanalysis of address range."""
+    if start_ea >= end_ea:
+        raise ValueError("start address must be less than end address")
+    if end_ea - start_ea > 64 * 1024 * 1024:
+        raise ValueError("Reanalyze range exceeds maximum allowed 64 MiB")
     def _inner():
         idc.plan_and_wait(start_ea, end_ea)
         return {"success": True, "start": hex(start_ea), "end": hex(end_ea)}
@@ -2069,6 +2520,11 @@ def set_lvar_type_api(func_ea, var_name, type_str):
 
 
 def _modify_lvar(func_ea, var_name, *, type_str=None, comment=None):
+    var_name = _text_arg(var_name, 'var')
+    if type_str is not None:
+        type_str = _c_decl_arg(type_str, 'type')
+    if comment is not None:
+        comment = _comment_arg(comment, "comment")
     if not HAS_HEXRAYS:
         return {"error": "Hex-Rays not available"}
     def _inner():
@@ -2123,6 +2579,7 @@ def set_lvar_comment_api(func_ea, var_name, cmt):
 # ─── Microcode API ───────────────────────────────────────────────────────────
 
 def get_microcode(ea, maturity=7):
+    maturity = bounded_int(maturity, 'maturity', 0, 8)
     if not HAS_HEXRAYS: return {"error": "Hex-Rays not available"}
     def _inner():
         f = ida_funcs.get_func(ea)
@@ -2157,15 +2614,16 @@ def get_local_types():
             if name:
                 tif = ida_typeinf.tinfo_t()
                 if tif.get_numbered_type(til, ordinal):
-                    types.append({"ordinal":ordinal,"name":name,"type":str(tif),"size":tif.get_size()})
+                    types.append({"ordinal":ordinal,"name":name,"type":str(tif),"size":_safe_tinfo_size(tif, None)})
         return {"types":types,"count":len(types)}
     return safe_read(_inner)
 
 def get_type_by_name(name):
+    name = _text_arg(name, 'name', 256)
     def _inner():
         tif = ida_typeinf.tinfo_t()
         if tif.get_named_type(ida_typeinf.get_idati(), name):
-            details = {"name":name,"type":str(tif),"size":tif.get_size(),"is_struct":tif.is_struct(),
+            details = {"name":name,"type":str(tif),"size":_safe_tinfo_size(tif, None),"is_struct":tif.is_struct(),
                        "is_union":tif.is_union(),"is_enum":tif.is_enum(),"is_ptr":tif.is_ptr(),
                        "is_func":tif.is_func(),"is_array":tif.is_array()}
             if tif.is_struct() or tif.is_union():
@@ -2173,19 +2631,21 @@ def get_type_by_name(name):
                 if tif.get_udt_details(udt):
                     members = []
                     for m in udt:
-                        members.append({"name":m.name,"offset":m.offset//8,"size":m.size//8,"type":str(m.type)})
+                        members.append({"name":m.name,"offset":m.offset//8,"size":_safe_udm_byte_size(m.size, None),"type":str(m.type)})
                     details["members"] = members
             return details
         return {"error":f"Type '{name}' not found"}
     return safe_read(_inner)
 
 def create_type_from_c(c_decl):
+    c_decl = _c_decl_arg(c_decl, "definition")
     def _inner():
-        count = idc.parse_decls(c_decl, idc.PT_TYP)
+        count = _parse_decls_rollback_on_error_inner(c_decl, getattr(idc, 'PT_TYP', 1))
         return {"success": count == 0, "parse_errors": count, "definition": c_decl}
     return safe_write(_inner)
 
 def delete_local_type(name):
+    name = _text_arg(name, 'name', 256)
     def _inner():
         til = ida_typeinf.get_idati()
         ordinal = ida_typeinf.get_type_ordinal(til, name)
@@ -2205,16 +2665,72 @@ def get_type_libraries():
         return {"libraries":tils,"count":len(tils)}
     return safe_read(_inner)
 
+_BARE_TIL_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+
+
 def load_til_api(name):
+    raw_name = _text_arg(name, 'name', 4096)
+    is_path_like = ("/" in raw_name or "\\" in raw_name or ":" in raw_name or ".." in raw_name)
+    if is_path_like:
+        if not ALLOWED_IMPORT_ROOTS:
+            raise PermissionError(
+                "Loading external .til paths requires IDA_BRIDGE_ALLOWED_IMPORT_ROOTS; pass a bare built-in TIL name"
+            )
+        til_target = _validate_trusted_file_path(raw_name, write=False, roots=ALLOWED_IMPORT_ROOTS)
+        if not til_target.lower().endswith(".til"):
+            raise ValueError("External type library path must end with '.til'")
+    else:
+        til_stem = raw_name.rstrip(" .").split(".", 1)[0].lower()
+        if (
+            raw_name.strip() != raw_name
+            or _has_trailing_dots_or_spaces(raw_name)
+            or til_stem in _WIN32_RESERVED_STEMS
+            or _has_win32_reserved_device_name(raw_name)
+            or not _BARE_TIL_RE.fullmatch(raw_name)
+        ):
+            raise ValueError("Invalid type library name")
+        til_target = raw_name
+
     def _inner():
-        result = ida_typeinf.add_til(name, ida_typeinf.ADDTIL_DEFAULT)
-        return {"success":result!=0,"name":name}
+        if is_path_like and not os.path.isfile(til_target):
+            return {"success": False, "error": "Type library file not found", "name": os.path.basename(til_target)}
+        flags = getattr(ida_typeinf, "ADDTIL_SILENT", getattr(ida_typeinf, "ADDTIL_DEFAULT", 0))
+        result = ida_typeinf.add_til(til_target, flags)
+        ok_codes = (getattr(ida_typeinf, "ADDTIL_OK", 1), getattr(ida_typeinf, "ADDTIL_COMP", 2))
+        ok = (result is True) or (isinstance(result, int) and not isinstance(result, bool) and result in ok_codes)
+        disp_name = os.path.basename(til_target) if is_path_like else raw_name
+        if not ok:
+            aborted_code = getattr(ida_typeinf, "ADDTIL_ABORTED", 3)
+            reason = (
+                f"Type library '{disp_name}' is incompatible and was rejected (ADDTIL_ABORTED)"
+                if result == aborted_code
+                else f"Failed to load type library '{disp_name}'"
+            )
+            return {"success": False, "error": reason, "name": disp_name, "code": int(result) if isinstance(result, int) else 0}
+        return {"success": True, "name": disp_name, "code": int(result) if isinstance(result, int) else 1}
     return safe_write(_inner)
 
 # ─── Segments Extended ───────────────────────────────────────────────────────
 
 def create_segment_api(start, end, name, sclass="DATA", bitness=2):
+    if start >= end:
+        raise ValueError("start address must be less than end address")
+    if end - start > 256 * 1024 * 1024:
+        raise ValueError("Segment size exceeds maximum allowed 256 MiB")
+    name = _ident_arg(name, 'name', 256)
+    sclass = _ident_arg(sclass, 'class', 64)
+    bitness = bounded_int(bitness, 'bitness', 0, 2)
     def _inner():
+        if callable(getattr(ida_segment, "getseg", None)):
+            if ida_segment.getseg(start) is not None or ida_segment.getseg(end - 1) is not None:
+                raise ValueError("Requested range overlaps an existing segment")
+        if callable(getattr(ida_segment, "get_next_seg", None)):
+            nxt = ida_segment.get_next_seg(start)
+            nxt_start = getattr(nxt, "start_ea", None) if nxt is not None else None
+            if isinstance(nxt_start, int) and nxt_start < end:
+                raise ValueError("Requested range overlaps an existing segment")
+        if callable(getattr(ida_segment, "get_segm_by_name", None)) and ida_segment.get_segm_by_name(name) is not None:
+            raise ValueError(f"Segment '{name}' already exists")
         seg = ida_segment.segment_t()
         seg.start_ea = start; seg.end_ea = end; seg.bitness = bitness
         ok = ida_segment.add_segm_ex(seg, name, sclass, ida_segment.ADDSEG_NOSREG)
@@ -2223,23 +2739,92 @@ def create_segment_api(start, end, name, sclass="DATA", bitness=2):
 
 def delete_segment_api(ea):
     def _inner():
-        ok = ida_segment.del_segm(ea, ida_segment.SEGMOD_KILL)
+        flags = getattr(ida_segment, "SEGMOD_KILL", 1) | getattr(ida_segment, "SEGMOD_SILENT", 0)
+        ok = ida_segment.del_segm(ea, flags)
         return {"success":ok,"ea":hex(ea)}
     return safe_write(_inner)
 
 def set_segment_attrs_api(ea, attrs):
+    if not isinstance(attrs, dict):
+        raise ValueError("attrs must be a JSON object")
+    new_name = _ident_arg(attrs["name"], "name", 256) if "name" in attrs else None
+    new_class = _ident_arg(attrs["class"], "class", 64) if "class" in attrs else None
+    new_perm = None
+    if "perm" in attrs:
+        p = attrs["perm"]
+        if not isinstance(p, str) or not p or len(p) > 8 or (set(p.lower()) - set("rwx-")):
+            raise ValueError("perm must be a non-empty permission string containing only 'r', 'w', 'x', or '-'")
+        p_low = p.lower()
+        new_perm = 0
+        if "r" in p_low:
+            new_perm |= getattr(ida_segment, "SEGPERM_READ", 4)
+        if "w" in p_low:
+            new_perm |= getattr(ida_segment, "SEGPERM_WRITE", 2)
+        if "x" in p_low:
+            new_perm |= getattr(ida_segment, "SEGPERM_EXEC", 1)
+    if new_name is None and new_class is None and new_perm is None:
+        raise ValueError("Provide at least one of 'name', 'class', or 'perm'")
     def _inner():
         seg = ida_segment.getseg(ea)
-        if not seg: return {"error":f"No segment at {hex(ea)}"}
-        if "name" in attrs: ida_segment.set_segm_name(seg, attrs["name"])
-        if "class" in attrs: ida_segment.set_segm_class(seg, attrs["class"])
-        if "perm" in attrs:
-            p = attrs["perm"]; seg.perm = 0
-            if 'r' in p: seg.perm |= ida_segment.SEGPERM_READ
-            if 'w' in p: seg.perm |= ida_segment.SEGPERM_WRITE
-            if 'x' in p: seg.perm |= ida_segment.SEGPERM_EXEC
-            seg.update()
-        return {"success":True,"ea":hex(ea)}
+        if not seg:
+            return {"error": f"No segment at {hex(ea)}"}
+        if new_name is not None and callable(getattr(ida_segment, "get_segm_by_name", None)):
+            existing = ida_segment.get_segm_by_name(new_name)
+            if existing is not None:
+                same_seg = existing is seg
+                ex_start = getattr(existing, "start_ea", None)
+                seg_start = getattr(seg, "start_ea", None)
+                if not same_seg and (ex_start is None or seg_start is None or ex_start != seg_start):
+                    raise ValueError(f"Segment '{new_name}' already exists")
+        has_get_name = callable(getattr(ida_segment, "get_segm_name", None))
+        has_get_class = callable(getattr(ida_segment, "get_segm_class", None))
+        old_name = ida_segment.get_segm_name(seg) if has_get_name else None
+        old_class = ida_segment.get_segm_class(seg) if has_get_class else None
+        old_perm = getattr(seg, "perm", None)
+        ok = True
+        if new_name is not None:
+            res_n = ida_segment.set_segm_name(seg, new_name)
+            if res_n is False or res_n == 0:
+                ok = False
+            elif has_get_name:
+                if ida_segment.get_segm_name(seg) != new_name:
+                    ok = False
+                else:
+                    try:
+                        if ida_segment.get_segm_name(seg, 1) != new_name:
+                            ok = False
+                    except TypeError:
+                        pass
+        if ok and new_class is not None:
+            res_c = ida_segment.set_segm_class(seg, new_class)
+            if res_c is False or res_c == 0:
+                ok = False
+            elif has_get_class and ida_segment.get_segm_class(seg) != new_class:
+                ok = False
+        if ok and new_perm is not None:
+            seg.perm = new_perm
+            res_u = seg.update()
+            if res_u is False or res_u == 0:
+                ok = False
+        if not ok:
+            if new_name is not None and old_name is not None:
+                try:
+                    ida_segment.set_segm_name(seg, old_name)
+                except Exception:
+                    pass
+            if new_class is not None and old_class is not None:
+                try:
+                    ida_segment.set_segm_class(seg, old_class)
+                except Exception:
+                    pass
+            if new_perm is not None and old_perm is not None:
+                try:
+                    seg.perm = old_perm
+                    seg.update()
+                except Exception:
+                    pass
+            return {"success": False, "error": f"Failed to update segment attributes at {hex(ea)}", "ea": hex(ea)}
+        return {"success": True, "ea": hex(ea)}
     return safe_write(_inner)
 
 # ─── Instruction-Level API ───────────────────────────────────────────────────
@@ -2312,7 +2897,10 @@ def set_decompiler_timeout_api(timeout_ms=None, *, seconds=None):
     if seconds is not None:
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float, str)):
             raise ValueError("seconds must be a number")
-        sec_val = float(seconds)
+        try:
+            sec_val = float(seconds)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError("seconds must be a finite number between 0 and 3600") from exc
         if not (0.0 <= sec_val <= 3600.0):
             raise ValueError("seconds must be between 0 and 3600")
         timeout_ms = int(round(sec_val * 1000.0))
@@ -2336,14 +2924,41 @@ def set_decompiler_timeout_api(timeout_ms=None, *, seconds=None):
         }
     return safe_write(_inner)
 
+_CLASS_REGEX_META = set("^()[]{}+|\\")
+
+
+def _is_wildcard_class_glob(pat):
+    if not pat or not ("*" in pat or "?" in pat):
+        return False
+    if any(ch in _CLASS_REGEX_META for ch in pat):
+        return False
+    if ".*" in pat or ".?" in pat or pat.endswith("$"):
+        return False
+    if "*" in pat:
+        return True
+    return pat.startswith("?") or "??" in pat
+
+
+def _compile_class_filter(filter_pattern):
+    if filter_pattern is None or filter_pattern == "":
+        return False, None
+    if not isinstance(filter_pattern, str) or "\x00" in filter_pattern or len(filter_pattern) > 1024:
+        raise ValueError("filter must be a string of at most 1024 characters without NUL bytes")
+    if _is_wildcard_class_glob(filter_pattern):
+        norm = re.sub(r"\*+", "*", filter_pattern.lower())
+        return True, (lambda candidate, g=norm: _glob_fullmatch(g, (candidate or "").lower()))
+    return False, _compile_text_matcher(filter_pattern)
+
+
 def get_classes_api(filter_pattern=None, toplevel_only=False, include_hidden=False):
+    is_glob, matcher = _compile_class_filter(filter_pattern)
     def _inner():
         if HAS_HEXRAYS and hasattr(ida_hexrays, 'get_classes') and hasattr(ida_hexrays, 'classes_t'):
             out = ida_hexrays.classes_t()
             flt = None
-            if filter_pattern or toplevel_only or include_hidden:
+            if (is_glob and filter_pattern) or toplevel_only or include_hidden:
                 flt = ida_hexrays.class_filter_t()
-                if filter_pattern:
+                if is_glob and filter_pattern:
                     flt.name = str(filter_pattern)
                 flags = 0
                 if toplevel_only:
@@ -2363,6 +2978,10 @@ def get_classes_api(filter_pattern=None, toplevel_only=False, include_hidden=Fal
                 classes = []
                 for i in range(out.size()):
                     c = out.at(i)
+                    if matcher and not is_glob:
+                        fqn = f"{c.outer}::{c.name}" if c.outer else c.name
+                        if not (matcher(c.name or "") or matcher(fqn or "")):
+                            continue
                     classes.append({
                         "name": c.name,
                         "outer": c.outer or None,
@@ -2374,9 +2993,7 @@ def get_classes_api(filter_pattern=None, toplevel_only=False, include_hidden=Fal
                 return {"classes": classes, "count": len(classes), "source": "hexrays_class_model"}
         # Fallback to UDT structures when decompiler class model is not active
         structs = get_structs().get("structs", [])
-        if filter_pattern:
-            glob_expr = str(filter_pattern).replace('*', '.*').replace('?', '.')
-            matcher = _compile_text_matcher(glob_expr) if ('*' in str(filter_pattern) or '?' in str(filter_pattern)) else _compile_text_matcher(filter_pattern)
+        if matcher:
             structs = [s for s in structs if s.get("name") and matcher(s["name"])]
         classes = [
             {
@@ -2393,6 +3010,7 @@ def get_classes_api(filter_pattern=None, toplevel_only=False, include_hidden=Fal
     return safe_read(_inner)
 
 def get_class_details_api(name, ea=None, render=True, no_bodies=False):
+    name = _text_arg(name, 'name', 512)
     def _inner():
         if HAS_HEXRAYS and hasattr(ida_hexrays, 'get_class_info') and hasattr(ida_hexrays, 'class_info_t'):
             cls = ida_hexrays.class_t()
@@ -2632,6 +3250,11 @@ def _dbg_read_ip_sp(ida_dbg_mod):
 def _dbg_wait_sliced(timeout_sec=5, resume=False, wait_for_suspend=True, silent=True, wfne=None, for_helper=False):
     """Poll wait_for_next_event in 40ms WFNE_USEC | WFNE_SILENT slices so IDA's UI stays responsive and concurrent /api/dbg/pause never deadlocks."""
     timeout_sec = bounded_int(timeout_sec, 'timeout', 0, 300)
+    resume = _req_bool(resume, 'resume')
+    wait_for_suspend = _req_bool(wait_for_suspend, 'wait_for_suspend')
+    silent = _req_bool(silent, 'silent')
+    if wfne is not None:
+        wfne = bounded_int(wfne, 'wfne', 0, 0xFFFFFFFF)
     deadline = _time.monotonic() + timeout_sec
     first_poll = [True]
 
@@ -2795,14 +3418,31 @@ def dbg_get_status():
 def dbg_load_backend(name=None, remote=False, host="", port=-1, password="", use_remote=None, hostname=None):
     """Load a debugger backend (e.g. win32, linux, mac, gdb, windbg, dalvik) and configure remote target."""
     if use_remote is not None:
-        remote = bool(use_remote)
+        if not isinstance(use_remote, bool):
+            raise ValueError("remote must be a boolean")
+        remote = use_remote
+    elif not isinstance(remote, bool):
+        raise ValueError("remote must be a boolean")
+    if name is not None and (not isinstance(name, str) or len(name) > 128 or "\x00" in name):
+        raise ValueError("name must be a string of at most 128 characters without NUL bytes")
+    dbg_name_clean = (name or "").strip()
+    if dbg_name_clean and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", dbg_name_clean):
+        raise ValueError("Invalid debugger backend name")
     if hostname is not None and not host:
         host = hostname
+    if host is not None and (not isinstance(host, str) or len(host) > 512 or "\x00" in host):
+        raise ValueError("host must be a string without NUL bytes")
+    if password is not None and (not isinstance(password, str) or len(password) > 512 or "\x00" in password):
+        raise ValueError("password must be a string without NUL bytes")
+    if port is not None:
+        port = bounded_int(port, 'port', -1, 65535)
     if not remote:
         _require_dbg_control_allowed()
+    elif not dbg_name_clean:
+        raise ValueError("Debugger backend name is required when remote=true")
     def _inner():
         import ida_dbg
-        dbg_name = name
+        dbg_name = dbg_name_clean
         if not dbg_name:
             _auto_select_debugger(ida_dbg)
             try:
@@ -2820,6 +3460,12 @@ def dbg_load_backend(name=None, remote=False, host="", port=-1, password="", use
 
 def dbg_start_process(path=None, args="", sdir=None):
     _require_dbg_control_allowed()
+    if path is not None and (not isinstance(path, str) or len(path) > 4096 or "\x00" in path):
+        raise ValueError("path must be a string without NUL bytes")
+    if args is not None and (not isinstance(args, str) or len(args) > 8192 or "\x00" in args):
+        raise ValueError("args must be a string without NUL bytes")
+    if sdir is not None and (not isinstance(sdir, str) or len(sdir) > 4096 or "\x00" in sdir):
+        raise ValueError("sdir must be a string without NUL bytes")
     def _inner():
         import ida_dbg
         _auto_select_debugger(ida_dbg)
@@ -2866,6 +3512,8 @@ def dbg_list_processes():
 
 def dbg_attach_process(pid):
     _require_dbg_control_allowed()
+    if pid is None or (isinstance(pid, str) and not pid.strip()):
+        raise ValueError("pid is required")
     pid = bounded_int(pid, 'pid', -1, 2 ** 31 - 1)
     def _inner():
         import ida_dbg
@@ -2884,8 +3532,42 @@ def dbg_detach():
         return {"success": ok}
     return safe_write(_inner)
 
+_VALID_BP_ACTIONS = frozenset({"stop", "log_and_continue", "log_continue", "continue", "auto_continue"})
+_VALID_BP_ELANGS = frozenset({"", "python", "idc"})
+
+
+def _validate_bp_action_arg(action):
+    if action is None:
+        return None
+    if not isinstance(action, str) or len(action) > 64 or "\x00" in action:
+        raise ValueError("action must be a string without NUL bytes")
+    norm = action.strip().lower()
+    if not norm:
+        return None
+    if norm not in _VALID_BP_ACTIONS:
+        raise ValueError("action must be 'stop' or 'log_and_continue'")
+    return norm
+
+
+def _validate_bp_elang_arg(elang):
+    if elang is None:
+        return None
+    if not isinstance(elang, str) or len(elang) > 64 or "\x00" in elang:
+        raise ValueError("elang must be a string without NUL bytes")
+    norm = elang.strip().lower()
+    if norm not in _VALID_BP_ELANGS:
+        raise ValueError("elang must be 'Python' or 'IDC'")
+    return "" if not norm else ("Python" if norm == "python" else "IDC")
+
+
 def _resolve_bpt_type(ida_dbg_mod, mode_str, is_hw):
+    if mode_str is not None and not isinstance(mode_str, str):
+        raise ValueError("mode must be a string")
     mode = (mode_str or "").strip().lower()
+    if not mode:
+        if is_hw:
+            return _bpt_const(ida_dbg_mod, "BPT_EXEC", 0), True, "exec"
+        return _bpt_const(ida_dbg_mod, "BPT_SOFT", 4), False, "soft"
     if mode in ("write", "w"):
         return _bpt_const(ida_dbg_mod, "BPT_WRITE", 1), True, "write"
     if mode in ("read", "r"):
@@ -2900,38 +3582,65 @@ def _resolve_bpt_type(ida_dbg_mod, mode_str, is_hw):
         return _bpt_const(ida_dbg_mod, "BPT_SOFT", 4), False, "soft"
     if mode in ("soft", "sw", "software"):
         return _bpt_const(ida_dbg_mod, "BPT_SOFT", 4), False, "soft"
-    if is_hw:
-        return _bpt_const(ida_dbg_mod, "BPT_EXEC", 0), True, "exec"
-    return _bpt_const(ida_dbg_mod, "BPT_SOFT", 4), False, "soft"
+    raise ValueError(f"Invalid breakpoint mode '{mode_str}'")
+
+def _parse_log_regs_arg(log_regs):
+    if log_regs is None:
+        return []
+    if isinstance(log_regs, str):
+        if len(log_regs) > 1024 or "\x00" in log_regs:
+            raise ValueError("log_regs must not contain NUL bytes")
+        return [r.strip() for r in log_regs.split(",") if r.strip()]
+    if isinstance(log_regs, (list, tuple)):
+        if len(log_regs) > 64:
+            raise ValueError("log_regs may contain at most 64 register names")
+        out = []
+        for item in log_regs:
+            if not isinstance(item, str) or len(item) > 64 or "\x00" in item:
+                raise ValueError("log_regs items must be strings without NUL bytes")
+            if item.strip():
+                out.append(item.strip())
+        return out
+    raise ValueError("log_regs must be a comma-separated string or list of register names")
+
 
 def dbg_set_bp(ea, is_hw=False, bp_type=None, size=0, condition=None, elang="Python", pass_count=0,
                trace_only=False, enabled=True, hardware=None, mode=None, tid=None, action=None,
                auto_continue=False, log_regs=None):
-    _require_condition_exec_allowed(condition)
+    condition = _require_condition_exec_allowed(condition)
+    is_hw = _req_bool(is_hw, "hardware")
     if hardware is not None:
-        is_hw = bool(hardware)
+        is_hw = _req_bool(hardware, "hardware")
+    trace_only = _req_bool(trace_only, "trace_only")
+    enabled = _req_bool(enabled, "enabled")
+    auto_continue = _req_bool(auto_continue, "auto_continue")
+    if mode is not None and (not isinstance(mode, str) or len(mode) > 64 or "\x00" in mode):
+        raise ValueError("mode must be a string without NUL bytes")
+    if bp_type is not None and (not isinstance(bp_type, str) or len(bp_type) > 64 or "\x00" in bp_type):
+        raise ValueError("mode must be a string without NUL bytes")
+    if elang is not None:
+        elang = _validate_bp_elang_arg(elang)
     if mode is not None and bp_type is None:
         bp_type = mode
-    if size:
-        size = bounded_int(size, 'breakpoint size', 0, 64)
-    if pass_count:
-        pass_count = bounded_int(pass_count, 'pass_count', 0, 2 ** 31 - 1)
+    if bp_type is not None:
+        _resolve_bpt_type(None, bp_type, is_hw)
+    size = bounded_int(size, 'breakpoint size', 0, 64)
+    pass_count = bounded_int(pass_count, 'pass_count', 0, 2 ** 31 - 1)
     if tid is not None:
         tid = bounded_int(tid, 'tid', 0, 2 ** 31 - 1)
-    act_norm = (action or ("log_and_continue" if auto_continue else "stop")).strip().lower()
+    validated_act = _validate_bp_action_arg(action)
+    act_norm = validated_act or ("log_and_continue" if auto_continue else "stop")
     if act_norm in ("log_and_continue", "log_continue", "continue", "auto_continue"):
         auto_continue = True
         act_norm = "log_and_continue"
     else:
         act_norm = "stop"
-    if isinstance(log_regs, str):
-        log_regs = [r.strip() for r in log_regs.split(",") if r.strip()]
-    elif isinstance(log_regs, (list, tuple)):
-        log_regs = [str(r).strip() for r in log_regs if str(r).strip()]
-    else:
-        log_regs = []
+    log_regs = _parse_log_regs_arg(log_regs)
     def _inner():
         import ida_dbg
+        dbg_on = bool(ida_dbg.is_debugger_on()) if callable(getattr(ida_dbg, "is_debugger_on", None)) else False
+        if not dbg_on and callable(getattr(ida_bytes, "is_mapped", None)) and not ida_bytes.is_mapped(ea):
+            raise ValueError(f"Address {hex(ea)} is not mapped")
         btype, hw_flag, mode_name = _resolve_bpt_type(ida_dbg, bp_type, is_hw)
         bp_size = size if size > 0 else (1 if hw_flag else 0)
         # Keep exact 3-arg or 1-arg add_bpt call when default software/hw exec is used
@@ -2943,8 +3652,8 @@ def dbg_set_bp(ea, is_hw=False, bp_type=None, size=0, condition=None, elang="Pyt
             if hasattr(ida_dbg, 'bpt_t') and hasattr(ida_dbg, 'get_bpt') and hasattr(ida_dbg, 'update_bpt'):
                 bp = ida_dbg.bpt_t()
                 if ida_dbg.get_bpt(ea, bp):
-                    if condition is not None:
-                        bp.condition = str(condition)
+                    if condition:
+                        bp.condition = condition
                         if elang:
                             bp.elang = str(elang)
                     if pass_count > 0:
@@ -2996,10 +3705,12 @@ def dbg_del_bp(ea):
 
 def dbg_toggle_bp(ea, enabled=True, enable=None):
     if enable is not None:
-        enabled = bool(enable)
+        enabled = _req_bool(enable, "enable")
+    else:
+        enabled = _req_bool(enabled, "enabled")
     def _inner():
         import ida_dbg
-        if bool(enabled):
+        if enabled:
             ok = bool(ida_dbg.enable_bpt(ea, True) if hasattr(ida_dbg, 'enable_bpt') else False)
         else:
             if hasattr(ida_dbg, 'disable_bpt'):
@@ -3008,18 +3719,29 @@ def dbg_toggle_bp(ea, enabled=True, enable=None):
                 ok = bool(ida_dbg.enable_bpt(ea, False))
             else:
                 ok = False
-        return {"success": ok, "ea": hex(ea), "module_rva": _format_module_rva_inner(ea), "enabled": bool(enabled)}
+        return {"success": ok, "ea": hex(ea), "module_rva": _format_module_rva_inner(ea), "enabled": enabled}
     return safe_write(_inner)
 
 def dbg_update_bp(ea, condition=None, elang=None, pass_count=None, trace_only=None, enabled=None,
                   mode=None, size=None, tid=None, action=None, auto_continue=None, log_regs=None):
-    _require_condition_exec_allowed(condition)
+    condition = _require_condition_exec_allowed(condition)
+    trace_only = _opt_bool(trace_only, "trace_only")
+    enabled = _opt_bool(enabled, "enabled")
+    auto_continue = _opt_bool(auto_continue, "auto_continue")
     if pass_count is not None:
         pass_count = bounded_int(pass_count, 'pass_count', 0, 2 ** 31 - 1)
     if size is not None:
         size = bounded_int(size, 'breakpoint size', 0, 64)
     if tid is not None and tid != -1:
         tid = bounded_int(tid, 'tid', 0, 2 ** 31 - 1)
+    action = _validate_bp_action_arg(action)
+    if mode is not None:
+        if not isinstance(mode, str) or len(mode) > 64 or "\x00" in mode:
+            raise ValueError("mode must be a string without NUL bytes")
+        _resolve_bpt_type(None, mode, True)
+    if elang is not None:
+        elang = _validate_bp_elang_arg(elang)
+    parsed_log_regs = _parse_log_regs_arg(log_regs) if log_regs is not None else None
     def _inner():
         import ida_dbg
         if not (hasattr(ida_dbg, 'bpt_t') and hasattr(ida_dbg, 'get_bpt') and hasattr(ida_dbg, 'update_bpt')):
@@ -3028,8 +3750,11 @@ def dbg_update_bp(ea, condition=None, elang=None, pass_count=None, trace_only=No
         if not ida_dbg.get_bpt(ea, bp):
             return {"error": f"No breakpoint found at {hex(ea)}"}
         if condition is not None:
-            bp.condition = str(condition)
-        if elang is not None:
+            bp.condition = condition
+            if not condition and hasattr(bp, 'elang'):
+                bp.elang = ""
+        eff_cond = condition if condition is not None else (getattr(bp, 'condition', '') or '').strip()
+        if elang is not None and eff_cond:
             bp.elang = str(elang)
         if pass_count is not None:
             bp.pass_count = int(pass_count)
@@ -3065,11 +3790,8 @@ def dbg_update_bp(ea, condition=None, elang=None, pass_count=None, trace_only=No
         if auto_continue is not None:
             pol["auto_continue"] = bool(auto_continue)
             pol["action"] = "log_and_continue" if pol["auto_continue"] else "stop"
-        if log_regs is not None:
-            if isinstance(log_regs, str):
-                pol["log_regs"] = [r.strip() for r in log_regs.split(",") if r.strip()]
-            elif isinstance(log_regs, (list, tuple)):
-                pol["log_regs"] = [str(r).strip() for r in log_regs if str(r).strip()]
+        if parsed_log_regs is not None:
+            pol["log_regs"] = parsed_log_regs
         return {
             "success": ok,
             "ea": hex(ea),
@@ -3147,21 +3869,70 @@ def dbg_export_bps(output_path=None):
 
 def dbg_import_bps(breakpoints=None, input_path=None, clear_existing=False):
     """Restore a set of breakpoints from a list or JSON file, resolving module+RVA across ASLR."""
-    if input_path:
-        in_file = _validate_trusted_file_path(input_path, write=False)
-        if not os.path.isfile(in_file):
-            return {"error": "Breakpoint file not found"}
-        with open(in_file, "r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-        if isinstance(loaded, dict):
-            breakpoints = loaded.get("breakpoints", [])
-        elif isinstance(loaded, list):
-            breakpoints = loaded
-    if not isinstance(breakpoints, list):
-        raise ValueError("breakpoints must be a list or loaded via input_path")
-    for item in breakpoints:
-        if isinstance(item, dict):
-            _require_condition_exec_allowed(item.get("condition"))
+    clear_existing = _req_bool(clear_existing, "clear_existing")
+    if input_path is not None:
+        if not isinstance(input_path, str):
+            raise ValueError("input_path must be a string")
+        if input_path.strip():
+            in_file = _validate_trusted_file_path(input_path, write=False)
+            if not os.path.isfile(in_file):
+                return {"error": "Breakpoint file not found"}
+            with open(in_file, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                breakpoints = loaded.get("breakpoints", [])
+            elif isinstance(loaded, list):
+                breakpoints = loaded
+            else:
+                raise ValueError("Breakpoint import file must contain a JSON object or array")
+    if not isinstance(breakpoints, list) or len(breakpoints) > 1024:
+        raise ValueError("breakpoints must be a list of at most 1024 items")
+
+    validated_items = []
+    for idx, item in enumerate(breakpoints):
+        if not isinstance(item, dict):
+            raise ValueError(f"breakpoints[{idx}] must be an object")
+        raw_mod_rva = item.get("module_rva")
+        if raw_mod_rva is not None:
+            if not isinstance(raw_mod_rva, str) or len(raw_mod_rva) > 1024 or "\x00" in raw_mod_rva or "\x00" in unquote(raw_mod_rva):
+                raise ValueError("module_rva must be a string without NUL bytes")
+            raw_mod_rva = raw_mod_rva.strip() or None
+        raw_ea = item.get("ea")
+        if raw_ea is not None:
+            if isinstance(raw_ea, bool) or not isinstance(raw_ea, (str, int)):
+                raise ValueError("ea must be a hexadecimal string, symbol, or integer")
+            if isinstance(raw_ea, str):
+                if len(raw_ea) > 1024 or "\x00" in raw_ea or "\x00" in unquote(raw_ea):
+                    raise ValueError("ea must not contain NUL bytes")
+                raw_ea = raw_ea.strip() or None
+        if raw_mod_rva is None and raw_ea is None:
+            raise ValueError(f"breakpoints[{idx}] requires 'ea' or 'module_rva'")
+
+        hw = _field_bool(item, "hardware", False)
+        if "type_name" in item and item["type_name"] is not None:
+            if not isinstance(item["type_name"], str) or len(item["type_name"]) > 64 or "\x00" in item["type_name"]:
+                raise ValueError("type_name must be a string without NUL bytes")
+        if "mode" in item and item["mode"] is not None:
+            if not isinstance(item["mode"], str) or len(item["mode"]) > 64 or "\x00" in item["mode"]:
+                raise ValueError("mode must be a string without NUL bytes")
+        eff_mode = item.get("type_name") or item.get("mode") or "exec"
+        _resolve_bpt_type(None, eff_mode, hw)
+        sz = bounded_int(1 if "size" not in item else item["size"], "breakpoint size", 0, 64)
+        cond = _require_condition_exec_allowed("" if item.get("condition") is None else item["condition"])
+        if "elang" in item and item["elang"] is not None:
+            validated_elang = _validate_bp_elang_arg(item["elang"])
+            eff_elang = validated_elang or "Python"
+        else:
+            eff_elang = "Python"
+        pc = bounded_int(0 if "pass_count" not in item else item["pass_count"], "pass_count", 0, 2 ** 31 - 1)
+        tr = _field_bool(item, "trace_only", False)
+        en = _field_bool(item, "enabled", True)
+        tid_val = bounded_int(item["tid"], "tid", 0, 2 ** 31 - 1) if item.get("tid") is not None else None
+        act = _validate_bp_action_arg(item.get("action", "stop")) or "stop"
+        ac = _field_bool(item, "auto_continue", False)
+        lr = _parse_log_regs_arg(item.get("log_regs", []))
+        validated_items.append((raw_mod_rva, raw_ea, hw, eff_mode, sz, cond, eff_elang, pc, tr, en, tid_val, act, ac, lr))
+
     if clear_existing:
         existing = dbg_list_bps().get("breakpoints", [])
         for item in existing:
@@ -3169,37 +3940,42 @@ def dbg_import_bps(breakpoints=None, input_path=None, clear_existing=False):
                 dbg_del_bp(parse_ea(item["ea"]))
             except Exception:
                 pass
+
     restored = []
     errors = []
-    for item in breakpoints:
-        if not isinstance(item, dict):
-            continue
-        addr_spec = item.get("module_rva") or item.get("ea")
-        if not addr_spec:
-            continue
+    for raw_mod_rva, raw_ea, hw, eff_mode, sz, cond, eff_elang, pc, tr, en, tid_val, act, ac, lr in validated_items:
+        label = str(raw_mod_rva if raw_mod_rva is not None else raw_ea)
         try:
-            try:
-                target_ea = parse_ea(addr_spec)
-            except Exception:
-                target_ea = parse_ea(item.get("ea", "0"))
+            if raw_mod_rva is not None:
+                try:
+                    target_ea = parse_ea(raw_mod_rva)
+                except ValueError:
+                    if raw_ea is None:
+                        raise
+                    target_ea = parse_ea(raw_ea)
+            else:
+                target_ea = parse_ea(raw_ea)
             bp_res = dbg_set_bp(
                 target_ea,
-                hardware=item.get("hardware", False),
-                mode=item.get("type_name") or item.get("mode") or "exec",
-                size=item.get("size", 1),
-                condition=item.get("condition") or "",
-                elang=item.get("elang") or "Python",
-                pass_count=item.get("pass_count", 0),
-                trace_only=item.get("trace_only", False),
-                enabled=item.get("enabled", True),
-                tid=item.get("tid"),
-                action=item.get("action", "stop"),
-                auto_continue=item.get("auto_continue", False),
-                log_regs=item.get("log_regs", []),
+                hardware=hw,
+                mode=eff_mode,
+                size=sz,
+                condition=cond,
+                elang=eff_elang,
+                pass_count=pc,
+                trace_only=tr,
+                enabled=en,
+                tid=tid_val,
+                action=act,
+                auto_continue=ac,
+                log_regs=lr,
             )
-            restored.append(bp_res)
+            if bp_res.get("success", False):
+                restored.append(bp_res)
+            else:
+                errors.append({"target": label, "error": bp_res.get("error") or f"IDA refused breakpoint at {hex(target_ea)}"})
         except Exception as exc:
-            errors.append({"target": str(addr_spec), "error": str(exc)})
+            errors.append({"target": label, "error": str(exc)})
     return {
         "success": len(errors) == 0,
         "restored": restored,
@@ -3208,6 +3984,8 @@ def dbg_import_bps(breakpoints=None, input_path=None, clear_existing=False):
     }
 
 def dbg_step_into_api(wait=False, timeout=5):
+    wait = _req_bool(wait, "wait")
+    timeout = bounded_int(timeout, "timeout", 0, 300)
     def _inner():
         global _last_dbg_stop_reason
         import ida_dbg
@@ -3221,6 +3999,8 @@ def dbg_step_into_api(wait=False, timeout=5):
     return res
 
 def dbg_step_over_api(wait=False, timeout=5):
+    wait = _req_bool(wait, "wait")
+    timeout = bounded_int(timeout, "timeout", 0, 300)
     def _inner():
         global _last_dbg_stop_reason
         import ida_dbg
@@ -3235,6 +4015,8 @@ def dbg_step_over_api(wait=False, timeout=5):
 
 def dbg_step_out_api(wait=False, timeout=5):
     """Step until current function returns (step_until_ret)."""
+    wait = _req_bool(wait, "wait")
+    timeout = bounded_int(timeout, "timeout", 0, 300)
     def _inner():
         global _last_dbg_stop_reason
         import ida_dbg
@@ -3250,6 +4032,10 @@ def dbg_step_out_api(wait=False, timeout=5):
 
 def dbg_run_to_api(ea, pid=-1, tid=0, wait=False, timeout=10):
     """Run execution until address ea."""
+    pid = bounded_int(pid, "pid", -1, 2 ** 31 - 1)
+    tid = bounded_int(tid, "tid", 0, 2 ** 31 - 1)
+    wait = _req_bool(wait, "wait")
+    timeout = bounded_int(timeout, "timeout", 0, 300)
     def _inner():
         global _last_dbg_stop_reason
         import ida_dbg
@@ -3266,6 +4052,8 @@ def dbg_run_to_api(ea, pid=-1, tid=0, wait=False, timeout=10):
     return res
 
 def dbg_continue_api(wait=False, timeout=10):
+    wait = _req_bool(wait, "wait")
+    timeout = bounded_int(timeout, "timeout", 0, 300)
     def _inner():
         global _last_dbg_stop_reason
         import ida_dbg
@@ -3404,11 +4192,17 @@ def dbg_get_regs(tid=None, include_all=False):
 
 def dbg_set_reg(name, value, tid=None):
     """Set CPU register value in the active debugger, restoring the previously selected thread."""
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("Register name must be a non-empty string")
+    if not isinstance(name, str) or not name.strip() or len(name) > 64 or "\x00" in name:
+        raise ValueError("Register name must be a non-empty string without NUL bytes")
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise ValueError("Register value must be an int or hex string")
+    if isinstance(value, str) and "\x00" in value:
+        raise ValueError("Register value must not contain NUL bytes")
     int_val = int(value.strip(), 0) if isinstance(value, str) else int(value)
+    if not 0 <= int_val < (1 << 64):
+        raise ValueError("Register value must be between 0 and 0xffffffffffffffff")
+    if tid is not None:
+        tid = bounded_int(tid, 'tid', 0, 2 ** 31 - 1)
     def _inner():
         import ida_dbg
         if not ida_dbg.is_debugger_on():
@@ -3479,6 +4273,8 @@ def dbg_read_mem(ea, size):
     return safe_read(_inner)
 
 def dbg_write_mem(ea, hex_bytes):
+    if not isinstance(hex_bytes, str):
+        raise ValueError("bytes must be a hex string")
     data = bytes.fromhex(hex_bytes)
     bounded_int(len(data), 'memory write size', 1, MAX_TRANSFER)
     def _inner():
@@ -3679,6 +4475,8 @@ def dbg_get_threads():
 def dbg_thread_control(tid, action="select"):
     """Select, suspend, or resume a thread by TID."""
     tid = bounded_int(tid, 'tid', 0, 2 ** 31 - 1)
+    if action is not None and not isinstance(action, str):
+        raise ValueError("action must be a string")
     act = (action or "").strip().lower()
     if act not in ("select", "suspend", "resume"):
         raise ValueError("action must be 'select', 'suspend', or 'resume'")
@@ -3727,10 +4525,23 @@ def dbg_get_stack():
 
 def dbg_configure_trace_api(mode=None, enabled=True, trace_size=None, options=None, insn=None, func=None, bblk=None, step=None, buf_size=None):
     """Enable/disable execution tracing (insn, func, bblk, step)."""
+    if all(v is None for v in (mode, trace_size, options, insn, func, bblk, step, buf_size)):
+        raise ValueError("Provide at least one trace configuration option (insn, func, bblk, step, mode, or buf_size)")
+    enabled = _req_bool(enabled, "enabled")
+    insn = _opt_bool(insn, "insn")
+    func = _opt_bool(func, "func")
+    bblk = _opt_bool(bblk, "bblk")
+    step = _opt_bool(step, "step")
     if buf_size is not None and trace_size is None:
         trace_size = buf_size
     if trace_size is not None:
         trace_size = bounded_int(trace_size, 'trace_size', 0, 1000000)
+    if mode is not None and (not isinstance(mode, str) or "\x00" in mode):
+        raise ValueError("mode must be a string")
+    if options is not None:
+        options = bounded_int(options, 'options', 0, 0xFFFFFFFF)
+    if mode is not None and mode.strip().lower() not in ("insn", "func", "bblk", "step"):
+        raise ValueError("mode must be 'insn', 'func', 'bblk', or 'step'")
     def _inner():
         import ida_dbg
         if trace_size is not None and hasattr(ida_dbg, 'set_trace_size'):
@@ -3765,7 +4576,9 @@ def dbg_configure_trace_api(mode=None, enabled=True, trace_size=None, options=No
                 "step_trace": bool(ida_dbg.is_step_trace_enabled()) if hasattr(ida_dbg, 'is_step_trace_enabled') else bool(step),
                 "trace_size": trace_size,
             }
-        mode_norm = (mode or "insn").strip().lower()
+        if mode is None:
+            return {"success": True, "trace_size": trace_size}
+        mode_norm = mode.strip().lower()
         if mode_norm not in ("insn", "func", "bblk", "step"):
             raise ValueError("mode must be 'insn', 'func', 'bblk', or 'step'")
         ok = False
@@ -3883,10 +4696,24 @@ def dbg_get_exceptions_api():
 def dbg_configure_exception_api(code, name=None, desc=None, break_on=None, handle=None, msg=None, silent=None, Break=None, save_to_idb=True):
     """Define or update how the debugger handles a specific exception code, preserving unspecified existing fields."""
     if Break is not None:
-        break_on = bool(Break)
+        break_on = _req_bool(Break, "break")
+    else:
+        break_on = _opt_bool(break_on, "break_on")
+    handle = _opt_bool(handle, "handle")
+    msg = _opt_bool(msg, "msg")
+    silent = _opt_bool(silent, "silent")
+    save_to_idb = _req_bool(save_to_idb, "save")
     if isinstance(code, bool) or not isinstance(code, (int, str)):
         raise ValueError("Exception code must be an int or hex string")
+    if isinstance(code, str) and "\x00" in code:
+        raise ValueError("Exception code must not contain NUL bytes")
     exc_code = int(code.strip(), 0) if isinstance(code, str) else int(code)
+    if not 0 <= exc_code <= 0xFFFFFFFF:
+        raise ValueError("Exception code must be between 0 and 0xffffffff")
+    if name is not None and (not isinstance(name, str) or len(name) > 256 or "\x00" in name):
+        raise ValueError("name must be a string of at most 256 characters without NUL bytes")
+    if desc is not None and (not isinstance(desc, str) or len(desc) > 1024 or "\x00" in desc):
+        raise ValueError("desc must be a string of at most 1024 characters without NUL bytes")
     def _inner():
         import ida_dbg, ida_idd
         if not hasattr(ida_dbg, 'define_exception'):
@@ -3962,10 +4789,14 @@ def dbg_send_cmd_api(command):
 
 def dbg_appcall_api(func_target, args=None, proto=None, tid=None):
     """Execute an IDA Appcall in the suspended process."""
-    if not func_target:
+    if func_target is None or (isinstance(func_target, str) and not func_target.strip()):
         raise ValueError("func_target is required")
     if args is not None and not isinstance(args, list):
         raise ValueError("args must be a list")
+    if proto is not None and (not isinstance(proto, str) or len(proto) > 2048 or "\x00" in proto):
+        raise ValueError("proto must be a string without NUL bytes")
+    if tid is not None:
+        tid = bounded_int(tid, 'tid', 0, 2 ** 31 - 1)
     def _inner():
         import ida_dbg, ida_idd
         if not ida_dbg.is_debugger_on():
@@ -4095,17 +4926,31 @@ def get_strings_used(ea):
         }
     return safe_read(_inner)
 
-def undo_action():
+def _undo_or_redo(kernel_fn_name, ui_action_name):
     def _inner():
-        ok = ida_kernwin.process_ui_action("Undo")
-        return {"success":ok}
+        ok = False
+        try:
+            import ida_undo
+            fn = getattr(ida_undo, kernel_fn_name, None)
+            if callable(fn):
+                ok = bool(fn())
+        except Exception:
+            ok = False
+        if not ok and hasattr(ida_kernwin, "process_ui_action"):
+            ok = bool(ida_kernwin.process_ui_action(ui_action_name))
+        if ok and HAS_HEXRAYS and hasattr(ida_hexrays, "clear_cached_cfuncs"):
+            try:
+                ida_hexrays.clear_cached_cfuncs()
+            except Exception:
+                pass
+        return {"success": ok}
     return safe_write(_inner)
 
+def undo_action():
+    return _undo_or_redo("perform_undo", "Undo")
+
 def redo_action():
-    def _inner():
-        ok = ida_kernwin.process_ui_action("Redo")
-        return {"success":ok}
-    return safe_write(_inner)
+    return _undo_or_redo("perform_redo", "Redo")
 
 def get_cursor_pos():
     def _inner():
@@ -4275,9 +5120,11 @@ def parse_ea(ea_str):
     if isinstance(ea_str, int):
         value = ea_str
     else:
+        if '\x00' in ea_str or len(ea_str) > 1024:
+            raise ValueError('Address must not contain NUL bytes or exceed 1024 characters')
         s = unquote(ea_str).strip()
-        if not s:
-            raise ValueError('Address must not be empty')
+        if not s or '\x00' in s or len(s) > 512:
+            raise ValueError('Address must not be empty or contain NUL bytes')
         if re.fullmatch(r'0[xX][0-9a-fA-F]+', s):
             value = int(s, 16)
         elif re.fullmatch(r'[0-9a-fA-F]+', s):
@@ -4302,6 +5149,38 @@ def bounded_int(value, name, minimum, maximum):
     return result
 
 
+def _req_bool(value, name):
+    if type(value) is not bool:
+        raise ValueError(f'{name} must be a boolean')
+    return value
+
+
+def _opt_bool(value, name):
+    if value is None:
+        return None
+    if type(value) is not bool:
+        raise ValueError(f'{name} must be a boolean')
+    return value
+
+
+def _field_bool(data, key, default):
+    if key not in data:
+        return default
+    return _req_bool(data[key], key)
+
+
+def _require_ea(data, key='ea'):
+    if key not in data or data[key] is None or (isinstance(data[key], str) and not data[key].strip()):
+        raise ValueError(f'{key} is required')
+    return parse_ea(data[key])
+
+
+def _require_field(data, key):
+    if key not in data or data[key] is None or (isinstance(data[key], str) and not data[key].strip()):
+        raise ValueError(f'{key} is required')
+    return data[key]
+
+
 def capture_evidence_api(
     ea=None,
     memory_ranges=None,
@@ -4314,19 +5193,30 @@ def capture_evidence_api(
     save_path=None,
 ):
     """Capture a complete forensic/debugging JSON evidence bundle (module, hashes, addresses, registers, stack, memory)."""
-    eff_output = output_path or save_path
-    out_file = _validate_trusted_file_path(eff_output, write=True) if eff_output else None
+    include_stack = _req_bool(include_stack, "include_stack")
+    include_modules = _req_bool(include_modules, "include_modules")
+    include_breakpoints = _req_bool(include_breakpoints, "include_breakpoints")
+    if notes is not None and (not isinstance(notes, str) or len(notes) > 65536 or "\x00" in notes):
+        raise ValueError("notes must be a string without NUL bytes")
+    eff_output = output_path if output_path is not None else save_path
+    if eff_output is not None and not isinstance(eff_output, str):
+        raise ValueError("output_path must be a string")
+    out_file = _validate_trusted_file_path(eff_output, write=True) if (eff_output and eff_output.strip()) else None
     stack_bytes = bounded_int(stack_bytes, 'stack_bytes', 0, 16384)
-    target_ea = parse_ea(ea) if ea is not None and str(ea).strip() != "" else None
+    target_ea = parse_ea(ea) if (ea is not None and not (isinstance(ea, str) and not ea.strip())) else None
     parsed_ranges = []
-    if memory_ranges:
-        if not isinstance(memory_ranges, list):
-            raise ValueError("memory_ranges must be a list of {ea, size, label} objects")
-        for item in memory_ranges[:32]:
-            if isinstance(item, dict) and item.get("ea") is not None:
-                r_ea = parse_ea(item["ea"])
-                r_sz = bounded_int(item.get("size", 64), "range size", 1, 65536)
-                parsed_ranges.append((r_ea, r_sz, item.get("label") or str(item["ea"])))
+    if memory_ranges is not None:
+        if not isinstance(memory_ranges, list) or len(memory_ranges) > 32:
+            raise ValueError("memory_ranges must be a list of at most 32 {ea, size, label} objects")
+        for item in memory_ranges:
+            if not isinstance(item, dict) or item.get("ea") in (None, ""):
+                raise ValueError("Each memory_ranges item must be an object with 'ea'")
+            r_ea = parse_ea(item["ea"])
+            r_sz = bounded_int(64 if "size" not in item else item["size"], "range size", 1, 65536)
+            lbl = item.get("label")
+            if lbl is not None and (not isinstance(lbl, str) or len(lbl) > 256 or "\x00" in lbl):
+                raise ValueError("label must be a string without NUL bytes")
+            parsed_ranges.append((r_ea, r_sz, lbl or str(item["ea"])))
 
     def _inner():
         info = get_info()
@@ -4481,20 +5371,43 @@ def _env_int(name, default, minimum, maximum):
 # Sessions launched by core/headless.py (idalib worker, background idat, or a
 # supervised GUI) export these variables. User-started IDA sessions are never
 # "managed": they cannot be closed over HTTP and never expire. The values are
-# captured once and removed from os.environ so processes started by IDA
-# (debuggees, a second IDA) never inherit the managed-session identity.
-MANAGED_SESSION = _env_flag("IDA_BRIDGE_MANAGED_SESSION", False)
-SESSION_MODE = ((os.environ.get("IDA_BRIDGE_SESSION_MODE") or "").strip().lower() or None) if MANAGED_SESSION else None
-if SESSION_MODE not in (None, "idalib", "idat", "gui"):
-    SESSION_MODE = "gui"
-HEADLESS_SESSION = bool(MANAGED_SESSION and SESSION_MODE in ("idalib", "idat"))
-IDLE_TIMEOUT_SEC = _env_int("IDA_BRIDGE_IDLE_TIMEOUT", 0, 0, 7 * 86400) if MANAGED_SESSION else 0
+# captured once, cached per process PID on `sys` so both IDAPython's two-pass
+# GUI plugin loader (__plugins__*) and session_worker's second load
+# (ph4ntom_ida_bridge_session) preserve them within the same process, and
+# removed from os.environ so child processes never inherit them.
+_cached_proc_env = getattr(sys, "_ph4ntom_managed_process_env", None)
+
+if "IDA_BRIDGE_MANAGED_SESSION" in os.environ:
+    MANAGED_SESSION = _env_flag("IDA_BRIDGE_MANAGED_SESSION", False)
+    SESSION_MODE = ((os.environ.get("IDA_BRIDGE_SESSION_MODE") or "").strip().lower() or None) if MANAGED_SESSION else None
+    if SESSION_MODE not in (None, "idalib", "idat", "gui"):
+        SESSION_MODE = "gui"
+    HEADLESS_SESSION = bool(MANAGED_SESSION and SESSION_MODE in ("idalib", "idat"))
+    IDLE_TIMEOUT_SEC = _env_int("IDA_BRIDGE_IDLE_TIMEOUT", 0, 0, 7 * 86400) if MANAGED_SESSION else 0
+    SESSION_NONCE = (os.environ.get("IDA_BRIDGE_SESSION_NONCE") or "").strip()[:64] if MANAGED_SESSION else ""
+    if MANAGED_SESSION:
+        _vars_to_pop = ["IDA_BRIDGE_MANAGED_SESSION", "IDA_BRIDGE_SESSION_MODE",
+                        "IDA_BRIDGE_IDLE_TIMEOUT", "IDA_BRIDGE_SESSION_NONCE"]
+        # In idat mode an auto-loaded __plugins__ copy imports before -S"session_worker.py"
+        # reads IDA_BRIDGE_PLUGIN_PATH; keep that path until session_worker consumes it.
+        if not __name__.startswith("__plugins__"):
+            _vars_to_pop.append("IDA_BRIDGE_PLUGIN_PATH")
+        for _managed_var in _vars_to_pop:
+            os.environ.pop(_managed_var, None)
+    setattr(sys, "_ph4ntom_managed_process_env",
+            (os.getpid(), (MANAGED_SESSION, SESSION_MODE, HEADLESS_SESSION, IDLE_TIMEOUT_SEC, SESSION_NONCE)))
+elif (isinstance(_cached_proc_env, tuple) and len(_cached_proc_env) == 2
+      and _cached_proc_env[0] == os.getpid() and not __name__.startswith("ph4ntom_test_")):
+    MANAGED_SESSION, SESSION_MODE, HEADLESS_SESSION, IDLE_TIMEOUT_SEC, SESSION_NONCE = _cached_proc_env[1]
+    if MANAGED_SESSION and not __name__.startswith("__plugins__"):
+        os.environ.pop("IDA_BRIDGE_PLUGIN_PATH", None)
+else:
+    MANAGED_SESSION = False
+    SESSION_MODE = None
+    HEADLESS_SESSION = False
+    IDLE_TIMEOUT_SEC = 0
+    SESSION_NONCE = ""
 IDLE_SAVE = _env_flag("IDA_BRIDGE_IDLE_SAVE", True)
-SESSION_NONCE = (os.environ.get("IDA_BRIDGE_SESSION_NONCE") or "").strip()[:64] if MANAGED_SESSION else ""
-if MANAGED_SESSION:
-    for _managed_var in ("IDA_BRIDGE_MANAGED_SESSION", "IDA_BRIDGE_SESSION_MODE", "IDA_BRIDGE_IDLE_TIMEOUT",
-                         "IDA_BRIDGE_SESSION_NONCE", "IDA_BRIDGE_PLUGIN_PATH"):
-        os.environ.pop(_managed_var, None)
 
 _activity_lock = threading.Lock()
 _last_activity = _time.monotonic()
@@ -4802,6 +5715,8 @@ if _IDBHooksBase is not None:
             return self._bump("byte_patched")
 
         def closebase(self, *args):
+            if _server is not None:
+                _unregister_instance(_server.server_port)
             return self._bump("closebase")
 
         def allsegs_moved(self, *args):
@@ -4918,11 +5833,77 @@ def get_struct_field_xrefs(struct_name, field_name, limit=200, offset=0):
                         pending += 1
             except Exception:
                 pass
+        if total == 0 and not scan_truncated and HAS_HEXRAYS and hasattr(ida_hexrays, "ctree_visitor_t"):
+            try:
+                member_offset = udm.offset // 8
+                target_name = tif.get_type_name() or struct_name
+                asg_ops = {
+                    getattr(ida_hexrays, name, -1)
+                    for name in (
+                        "cot_asg", "cot_asgbor", "cot_asgxor", "cot_asgband",
+                        "cot_asgadd", "cot_asgsub", "cot_asgmul", "cot_asgsshr",
+                        "cot_asgushr", "cot_asgshl", "cot_asgsdiv", "cot_asgudiv",
+                        "cot_asgsmod", "cot_asgumod", "cot_preinc", "cot_predec",
+                        "cot_postinc", "cot_postdec",
+                    )
+                } - {-1}
+                qty = int(ida_funcs.get_func_qty()) if hasattr(ida_funcs, "get_func_qty") else 0
+                typed_funcs, other_funcs = [], []
+                for f_idx in range(min(qty, 5000)):
+                    fn = ida_funcs.getn_func(f_idx)
+                    if fn is None:
+                        continue
+                    ftif = ida_typeinf.tinfo_t()
+                    if hasattr(ida_nalt, "get_tinfo") and ida_nalt.get_tinfo(ftif, fn.start_ea) and target_name in str(ftif):
+                        typed_funcs.append(fn.start_ea)
+                    elif qty <= 200:
+                        other_funcs.append(fn.start_ea)
+                ctree_deadline = _time.monotonic() + 0.45
+                seen_sites = set()
+
+                class _FieldVisitor(ida_hexrays.ctree_visitor_t):
+                    def __init__(self, entry_ea):
+                        super().__init__(getattr(ida_hexrays, "CV_PARENTS", 1))
+                        self.entry_ea = entry_ea
+
+                    def visit_expr(self, expr):
+                        if expr.op not in (getattr(ida_hexrays, "cot_memptr", -1), getattr(ida_hexrays, "cot_memref", -1)):
+                            return 0
+                        if getattr(expr, "m", None) != member_offset:
+                            return 0
+                        base_t = expr.x.type.get_pointed_object() if expr.op == getattr(ida_hexrays, "cot_memptr", -1) else expr.x.type
+                        bname = (base_t.get_type_name() if hasattr(base_t, "get_type_name") else None) or str(base_t)
+                        if bname not in (target_name, f"struct {target_name}", f"union {target_name}", f"const {target_name}"):
+                            return 0
+                        site_ea = expr.ea if getattr(expr, "ea", ida_idaapi.BADADDR) != ida_idaapi.BADADDR else self.entry_ea
+                        parent = self.parent_expr() if hasattr(self, "parent_expr") else None
+                        is_write = bool(parent is not None and getattr(parent, "op", None) in asg_ops and getattr(parent, "x", None) == expr)
+                        key = (site_ea, is_write)
+                        if key in seen_sites:
+                            return 0
+                        seen_sites.add(key)
+                        nonlocal total
+                        if total >= offset and len(refs) < limit:
+                            refs.append(_emit(site_ea, 2 if is_write else 3))
+                        total += 1
+                        return 0
+
+                for fea in typed_funcs + other_funcs:
+                    if _time.monotonic() >= ctree_deadline:
+                        break
+                    try:
+                        cfunc = ida_hexrays.decompile(fea)
+                    except Exception:
+                        cfunc = None
+                    if cfunc is not None and getattr(cfunc, "body", None) is not None:
+                        _FieldVisitor(cfunc.entry_ea).apply_to(cfunc.body, None)
+            except Exception:
+                pass
         return {
             "struct": tif.get_type_name() or struct_name,
             "field": udm.name,
             "field_offset": hex(udm.offset // 8),
-            "field_size": udm.size // 8,
+            "field_size": _safe_udm_byte_size(udm.size, None),
             "field_type": str(udm.type),
             "tid": hex(tid),
             "xrefs": refs,
@@ -5065,35 +6046,268 @@ def _disasm_span_inner(ea, length, limit=64):
     return lines
 
 
-def _create_undo_point_inner(action, ea):
+_BATCH_UNDO_SEQ = 0
+
+
+def _create_undo_point_inner(action, ea, *, label=None):
     try:
         import ida_undo
-        ida_undo.create_undo_point(f"ph4ntom.{action}", f"ph4ntom: {action} @ {hex(ea)}")
+        lbl = label if label is not None else f"ph4ntom: {action} @ {hex(ea)}"
+        res = ida_undo.create_undo_point(f"ph4ntom.{action}", lbl)
+        return res is not False and res != 0
+    except Exception:
+        return False
+
+
+def _unwind_batch_undo_point_inner(batch_undo_created, batch_label, did_mutate):
+    if not batch_undo_created:
+        return
+    try:
+        import ida_undo
+        perform = getattr(ida_undo, "perform_undo", None)
+        if not callable(perform):
+            return
+        get_lbl = getattr(ida_undo, "get_undo_action_label", None)
+        if callable(get_lbl):
+            if get_lbl() != batch_label:
+                return
+        elif not did_mutate:
+            return
+        if perform() and HAS_HEXRAYS and hasattr(ida_hexrays, "clear_cached_cfuncs"):
+            try:
+                ida_hexrays.clear_cached_cfuncs()
+            except Exception:
+                pass
     except Exception:
         pass
 
 
-def _redecode_patch_inner(ea, length):
-    """Re-create instructions over a patched code range without dropping the owning function."""
-    func = ida_funcs.get_func(ea)
-    func_start = func.start_ea if func else None
-    flags = getattr(ida_bytes, "DELIT_NOTRUNC", 0x4) | getattr(ida_bytes, "DELIT_KEEPFUNC", 0x20)
+def _mark_func_cfunc_dirty_inner(ea):
+    if not (HAS_HEXRAYS and hasattr(ida_funcs, "get_func") and hasattr(ida_hexrays, "mark_cfunc_dirty")):
+        return
+    try:
+        func = ida_funcs.get_func(ea)
+        if func is not None:
+            ida_hexrays.mark_cfunc_dirty(func.start_ea)
+    except Exception:
+        pass
+
+
+def _snapshot_inline_comments_inner(ea, length):
+    saved = {}
+    if not (callable(getattr(idc, "get_cmt", None)) and callable(getattr(idc, "set_cmt", None))):
+        return saved
+    get_head = getattr(ida_bytes, "get_item_head", None)
+    for addr in range(ea, ea + min(length, 4096)):
+        if callable(get_head):
+            try:
+                if get_head(addr) != addr:
+                    continue
+            except Exception:
+                pass
+        reg = idc.get_cmt(addr, False) or ""
+        rep = idc.get_cmt(addr, True) or ""
+        if reg or rep:
+            saved[addr] = (reg, rep)
+    return saved
+
+
+def _snapshot_func_metadata_inner(func):
+    if func is None:
+        return None
+    func_start = func.start_ea
+    fcmt_reg = ""
+    fcmt_rep = ""
+    if callable(getattr(idc, "get_func_cmt", None)):
+        try:
+            fcmt_reg = idc.get_func_cmt(func_start, False) or ""
+            fcmt_rep = idc.get_func_cmt(func_start, True) or ""
+        except Exception:
+            pass
+    regvars = []
+    try:
+        for i in range(int(getattr(func, "regvarqty", 0) or 0)):
+            rv = func.regvars[i]
+            regvars.append((rv.start_ea, rv.end_ea, rv.canon, rv.user, rv.cmt))
+    except Exception:
+        pass
+    tif = None
+    if callable(getattr(ida_typeinf, "tinfo_t", None)) and callable(getattr(ida_nalt, "get_tinfo", None)):
+        try:
+            cand_tif = ida_typeinf.tinfo_t()
+            if ida_nalt.get_tinfo(cand_tif, func_start):
+                tif = cand_tif
+        except Exception:
+            tif = None
+    lvinf = None
+    if (HAS_HEXRAYS and callable(getattr(ida_hexrays, "lvar_uservec_t", None))
+            and callable(getattr(ida_hexrays, "restore_user_lvar_settings", None))):
+        try:
+            cand_lv = ida_hexrays.lvar_uservec_t()
+            if ida_hexrays.restore_user_lvar_settings(cand_lv, func_start):
+                lvinf = cand_lv
+        except Exception:
+            lvinf = None
+    return {
+        "start_ea": func_start,
+        "end_ea": getattr(func, "end_ea", None),
+        "color": getattr(func, "color", None),
+        "fcmt_reg": fcmt_reg,
+        "fcmt_rep": fcmt_rep,
+        "regvars": regvars,
+        "tif": tif,
+        "lvinf": lvinf,
+    }
+
+
+def _restore_func_metadata_inner(current, snap):
+    if current is None or snap is None:
+        return
+    func_start = snap["start_ea"]
+    func_end = snap["end_ea"]
+    if isinstance(func_end, int) and callable(getattr(ida_funcs, "set_func_end", None)):
+        cur_end = getattr(current, "end_ea", None)
+        if isinstance(cur_end, int) and cur_end < func_end:
+            try:
+                ida_funcs.set_func_end(func_start, func_end)
+            except Exception:
+                pass
+    if snap["color"] is not None and getattr(current, "color", None) != snap["color"]:
+        try:
+            current.color = snap["color"]
+            if callable(getattr(ida_funcs, "update_func", None)):
+                ida_funcs.update_func(current)
+        except Exception:
+            pass
+    if callable(getattr(idc, "set_func_cmt", None)):
+        try:
+            if snap["fcmt_reg"]:
+                idc.set_func_cmt(func_start, snap["fcmt_reg"], False)
+            if snap["fcmt_rep"]:
+                idc.set_func_cmt(func_start, snap["fcmt_rep"], True)
+        except Exception:
+            pass
+    if snap["regvars"]:
+        try:
+            import ida_frame
+            if callable(getattr(ida_frame, "add_func_regvar", None)):
+                for s_ea, e_ea, canon, user, cmt in snap["regvars"]:
+                    ida_frame.add_func_regvar(func_start, s_ea, e_ea, canon, user, cmt)
+            elif callable(getattr(ida_frame, "add_regvar", None)):
+                for s_ea, e_ea, canon, user, cmt in snap["regvars"]:
+                    ida_frame.add_regvar(current, s_ea, e_ea, canon, user, cmt)
+        except Exception:
+            pass
+    if snap["tif"] is not None and callable(getattr(ida_typeinf, "apply_tinfo", None)):
+        try:
+            ida_typeinf.apply_tinfo(func_start, snap["tif"], getattr(ida_typeinf, "TINFO_DEFINITE", 1))
+        except Exception:
+            pass
+    if (snap["lvinf"] is not None and HAS_HEXRAYS
+            and callable(getattr(ida_hexrays, "save_user_lvar_settings", None))):
+        try:
+            ida_hexrays.save_user_lvar_settings(func_start, snap["lvinf"])
+        except Exception:
+            pass
+
+
+def _redecode_patch_inner(ea, length, extra_cmts=None, func_snap=None):
+    """Re-create instructions over a patched code range without dropping function metadata or comments."""
+    func = ida_funcs.get_func(ea) if callable(getattr(ida_funcs, "get_func", None)) else None
+    snap = func_snap if func_snap is not None else _snapshot_func_metadata_inner(func)
+    func_start = snap["start_ea"] if snap is not None else None
+    saved_cmts = _snapshot_inline_comments_inner(ea, length)
+    if extra_cmts:
+        merged = dict(extra_cmts)
+        merged.update(saved_cmts)
+        saved_cmts = merged
+
+    flags = getattr(ida_bytes, "DELIT_NOTRUNC", 0x4)
     ida_bytes.del_items(ea, flags, length)
     cursor = ea
+    heads = set()
     while cursor < ea + length:
         size = idc.create_insn(cursor)
         if not size:
             break
+        heads.add(cursor)
         cursor += size
+
     preserved = True
     if func_start is not None:
         current = ida_funcs.get_func(func_start)
-        if current is None:
+        dropped = current is None
+        if dropped:
             preserved = bool(ida_funcs.add_func(func_start))
-        elif hasattr(ida_funcs, "reanalyze_function"):
-            ida_funcs.reanalyze_function(current)
+            current = ida_funcs.get_func(func_start) if preserved else None
+        if current is not None:
+            if dropped or func_snap is not None:
+                _restore_func_metadata_inner(current, snap)
+            if hasattr(ida_funcs, "reanalyze_function"):
+                ida_funcs.reanalyze_function(current)
+            after_re = ida_funcs.get_func(func_start) if callable(getattr(ida_funcs, "get_func", None)) else current
+            if after_re is None:
+                readded = bool(ida_funcs.add_func(func_start))
+                if not readded and snap is not None and isinstance(snap.get("end_ea"), int):
+                    try:
+                        readded = bool(ida_funcs.add_func(func_start, snap["end_ea"]))
+                    except TypeError:
+                        pass
+                preserved = readded
+                current = ida_funcs.get_func(func_start) if readded else None
+                if current is not None:
+                    _restore_func_metadata_inner(current, snap)
+            else:
+                current = after_re
+            if current is not None and snap is not None and isinstance(snap.get("end_ea"), int) and callable(getattr(ida_funcs, "set_func_end", None)):
+                cur_end = getattr(current, "end_ea", None)
+                if isinstance(cur_end, int) and cur_end < snap["end_ea"]:
+                    try:
+                        ida_funcs.set_func_end(func_start, snap["end_ea"])
+                    except Exception:
+                        pass
+
+    # Restore inline comments AFTER add_func/reanalyze_function so IDA's add_func
+    # cannot consume or erase the item repeatable comment at func_start.
+    if saved_cmts and callable(getattr(idc, "set_cmt", None)):
+        for addr, (reg, rep) in saved_cmts.items():
+            if addr == ea or addr in heads:
+                try:
+                    if reg:
+                        idc.set_cmt(addr, reg, False)
+                    if rep:
+                        idc.set_cmt(addr, rep, True)
+                except Exception:
+                    pass
+
+    if func_start is not None and HAS_HEXRAYS and hasattr(ida_hexrays, "mark_cfunc_dirty"):
+        try:
+            ida_hexrays.mark_cfunc_dirty(func_start)
+        except Exception:
+            pass
     ida_auto.plan_range(ea, ea + length)
     return preserved
+
+
+def _plan_byte_redecode_inner(ea, length):
+    """If patching initialized code bytes, return (head_ea, span) to re-decode after writing; else None."""
+    if not (hasattr(ida_bytes, "is_code") and hasattr(ida_bytes, "get_flags") and hasattr(ida_bytes, "del_items")):
+        return None
+    head = ea
+    if hasattr(ida_bytes, "get_item_head"):
+        cand = ida_bytes.get_item_head(ea)
+        if isinstance(cand, int) and cand != getattr(ida_idaapi, "BADADDR", -1) and cand <= ea:
+            head = cand
+    if not ida_bytes.is_code(ida_bytes.get_flags(head)):
+        return None
+    need = (ea - head) + length
+    span = max(_covered_span_inner(head, need), need)
+    if callable(getattr(ida_segment, "getseg", None)):
+        seg = ida_segment.getseg(head)
+        seg_end = getattr(seg, "end_ea", None) if seg is not None else None
+        if isinstance(seg_end, int) and head < seg_end:
+            span = min(span, seg_end - head)
+    return (head, span)
 
 
 def _plan_patch_inner(ea, lines, nop_pad):
@@ -5108,6 +6322,24 @@ def _plan_patch_inner(ea, lines, nop_pad):
     seg = ida_segment.getseg(ea)
     if seg is None or ea + len(final) > seg.end_ea:
         raise ValueError("Patch would cross the end of the segment")
+    fchunk = None
+    if hasattr(ida_funcs, "get_fchunk"):
+        fchunk = ida_funcs.get_fchunk(ea)
+    elif hasattr(ida_funcs, "get_func"):
+        fchunk = ida_funcs.get_func(ea)
+    if fchunk is not None:
+        chunk_end = getattr(fchunk, "end_ea", None)
+        if isinstance(chunk_end, int) and ea + len(final) > chunk_end:
+            raise ValueError(
+                f"Patch ({len(final)} byte(s) at {hex(ea)}) would cross the end of the current function ({hex(chunk_end)})"
+            )
+    elif hasattr(ida_funcs, "get_next_fchunk"):
+        nxt = ida_funcs.get_next_fchunk(ea)
+        nxt_start = getattr(nxt, "start_ea", None) if nxt is not None else None
+        if isinstance(nxt_start, int) and ea < nxt_start < ea + len(final):
+            raise ValueError(
+                f"Patch ({len(final)} byte(s) at {hex(ea)}) would overwrite adjacent function at {hex(nxt_start)}"
+            )
     old = ida_bytes.get_bytes(ea, max(span, len(final)))
     if old is None:
         raise ValueError("Patch range must contain initialized bytes")
@@ -5167,6 +6399,7 @@ def _prepare_batch_patch_inner(item):
         except ValueError as exc:
             raise ValueError("bytes must be hexadecimal") from exc
         bounded_int(len(data), "patch size", 1, MAX_TRANSFER)
+        _ensure_within_single_segment_inner(ea, len(data))
         if ida_bytes.get_bytes(ea, len(data)) is None:
             raise ValueError("Patch range must contain initialized bytes")
         return data.hex()
@@ -5179,12 +6412,19 @@ def _prepare_batch_patch_inner(item):
 
 def _apply_batch_patch_inner(item):
     data = bytes.fromhex(item["new_bytes"])
-    was_code = bool(ida_bytes.is_code(ida_bytes.get_flags(item["ea"])))
-    _create_undo_point_inner(item["op"].replace("-", "_"), item["ea"])
+    redecode_plan = _plan_byte_redecode_inner(item["ea"], len(data))
+    item["redecode_span"] = redecode_plan
+    if redecode_plan is not None:
+        item["saved_cmts"] = _snapshot_inline_comments_inner(*redecode_plan)
+        func = ida_funcs.get_func(redecode_plan[0]) if callable(getattr(ida_funcs, "get_func", None)) else None
+        item["saved_func_meta"] = _snapshot_func_metadata_inner(func)
     ida_bytes.patch_bytes(item["ea"], data)
     ok = ida_bytes.get_bytes(item["ea"], len(data)) == data
-    if ok and was_code and item["op"] == "patch-asm":
-        _redecode_patch_inner(item["ea"], len(data))
+    if ok:
+        if redecode_plan is not None:
+            _redecode_patch_inner(*redecode_plan)
+        else:
+            _mark_func_cfunc_dirty_inner(item["ea"])
     return {"success": ok, "op": item["op"], "ea": hex(item["ea"]), "size": len(data), "new_bytes": data.hex()}
 
 
@@ -5288,7 +6528,7 @@ def search_instructions(pattern, start_ea=None, end_ea=None, limit=200, offset=0
         raise ValueError("time_budget must be between 0.5 and 60 seconds")
     window_size = len(matchers)
     state = {"ranges": None, "range_index": 0, "cursor": None, "scanned": 0, "done": False}
-    window = collections.deque(maxlen=window_size)
+    window = collections.deque()
     raw_matches = []
     total = 0
     has_more = False
@@ -5338,30 +6578,62 @@ def search_instructions(pattern, start_ea=None, end_ea=None, limit=200, offset=0
 
     deadline = _time.monotonic() + budget
     stop = False
-    while not stop and not state["done"] and _time.monotonic() < deadline:
-        for ea, text, size in safe_read(_chunk):
+    timed_out = False
+    next_unprocessed_ea = None
+    while not stop and not state["done"]:
+        if _time.monotonic() >= deadline:
+            timed_out = True
+            next_unprocessed_ea = state["cursor"]
+            break
+        chunk = safe_read(_chunk)
+        for idx, (ea, text, size) in enumerate(chunk):
             if text is None:
                 window.clear()
                 continue
             window.append((ea, text, size))
-            if len(window) == window_size and all(
-                any(matcher(cand) for cand in _insn_candidates(entry[1]))
-                for matcher, entry in zip(matchers, window)
-            ):
-                if total >= offset:
-                    if len(raw_matches) >= limit:
-                        has_more = True
-                        stop = True
-                        break
-                    raw_matches.append(list(window))
-                total += 1
+            if len(window) == window_size:
+                if all(
+                    any(matcher(cand) for cand in _insn_candidates(entry[1]))
+                    for matcher, entry in zip(matchers, window)
+                ):
+                    if total >= offset:
+                        if len(raw_matches) >= limit:
+                            has_more = True
+                            stop = True
+                            break
+                        raw_matches.append(list(window))
+                    total += 1
+                window.popleft()
             if _time.monotonic() >= deadline:
-                break
-    timed_out = not stop and not state["done"]
+                rem = chunk[idx + 1:]
+                has_rem_code = any(t is not None for _, t, _ in rem)
+                if has_rem_code or not state["done"]:
+                    timed_out = True
+                    if any(t is None for _, t, _ in rem) and not has_rem_code:
+                        window.clear()
+                    next_head_in_rem = next((r_ea for r_ea, r_t, _ in rem if r_t is not None), None)
+                    if next_head_in_rem is not None:
+                        # If a segment boundary occurred before next_head_in_rem, window cannot straddle it.
+                        first_rem_idx = next(i for i, (_, r_t, _) in enumerate(rem) if r_t is not None)
+                        if any(r_t is None for _, r_t, _ in rem[:first_rem_idx]):
+                            window.clear()
+                        next_unprocessed_ea = next_head_in_rem
+                    else:
+                        next_unprocessed_ea = state["cursor"]
+                    break
+        if stop or timed_out:
+            break
+    if not stop and not state["done"] and not timed_out:
+        timed_out = True
+        next_unprocessed_ea = state["cursor"]
     resume = None
     if timed_out:
-        # Resume at the start of the partial window so straddling sequences are not lost.
-        resume = window[0][0] if window else state["cursor"]
+        if window:
+            resume = window[0][0]
+        elif next_unprocessed_ea is not None:
+            resume = next_unprocessed_ea
+        elif state["ranges"] is not None and state["range_index"] < len(state["ranges"]):
+            resume = state["ranges"][state["range_index"]][0]
 
     def _enrich():
         result = []
@@ -5447,23 +6719,37 @@ _BATCH_QUERY_ALIASES = {
 MAX_BATCH_QUERY_OPS = 64
 
 
+def _utf8_json_len(value):
+    return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+
+
 def batch_query(operations, max_response_bytes=262144):
     """Run up to 64 read operations in one request with a hard response-size budget."""
     if not isinstance(operations, list) or not 1 <= len(operations) <= MAX_BATCH_QUERY_OPS:
         raise ValueError(f"operations must be a list of 1 to {MAX_BATCH_QUERY_OPS} objects")
     budget = bounded_int(max_response_bytes, "max_response_bytes", 4096, 4 * 1024 * 1024)
-    used, truncated, results = 0, False, []
+    envelope_overhead = 160
+    skip_stub_bytes = 75
+    hard_ceiling = budget + 480
+    used, truncated, skipped_omitted, results = envelope_overhead, False, 0, []
+    total_ops = len(operations)
     for index, op in enumerate(operations):
+        remaining_after = total_ops - index - 1
+        reserve = max(0, min(remaining_after, 14) * skip_stub_bytes - 420)
+        if truncated or used + reserve >= budget:
+            skip_entry = {"index": index, "ok": False, "skipped": True, "error": "budget exhausted"}
+            stub_len = _utf8_json_len(skip_entry) + 2
+            truncated = True
+            if used + stub_len <= hard_ceiling:
+                used += stub_len
+                results.append(skip_entry)
+            else:
+                skipped_omitted += 1
+            continue
         name = op.get("op") if isinstance(op, dict) else None
         canonical = _BATCH_QUERY_ALIASES.get(name, name) if isinstance(name, str) else None
         entry = {"index": index, "op": canonical or name, "ea": op.get("ea") if isinstance(op, dict) else None,
                  "ok": False, "data": None, "error": None}
-        if used >= budget:
-            entry["error"] = "skipped: response budget exhausted"
-            entry["skipped"] = True
-            truncated = True
-            results.append(entry)
-            continue
         try:
             if not isinstance(op, dict):
                 raise ValueError("Each operation must be an object")
@@ -5480,28 +6766,32 @@ def batch_query(operations, max_response_bytes=262144):
                 entry["error"] = str(data["error"])
             else:
                 entry["ok"], entry["data"] = True, data
-        except (ValueError, TypeError, KeyError, PermissionError) as exc:
+        except (ValueError, TypeError, KeyError, OverflowError, PermissionError) as exc:
             entry["error"] = str(exc)
         except Exception as exc:
             entry["error"] = f"Internal error ({type(exc).__name__})"
-        size = len(json.dumps(entry, ensure_ascii=False, default=str))
-        if used + size > budget:
+        size = _utf8_json_len(entry) + 2
+        if used + size + reserve > budget:
             entry.update(ok=False, data=None, truncated=True,
                          error=f"response budget exceeded ({size} bytes); query this op alone or raise max_response_bytes")
             truncated = True
-            size = len(json.dumps(entry, ensure_ascii=False, default=str))
+            size = _utf8_json_len(entry) + 2
         used += size
         results.append(entry)
     ok_count = sum(1 for entry in results if entry["ok"])
-    return {
+    response = {
         "results": results,
         "count": len(results),
         "ok_count": ok_count,
-        "error_count": len(results) - ok_count,
+        "error_count": total_ops - ok_count,
         "truncated": truncated,
-        "response_bytes": used,
+        **({"omitted_skipped_count": skipped_omitted} if skipped_omitted else {}),
+        "response_bytes": 0,
         "max_response_bytes": budget,
     }
+    for _ in range(2):
+        response["response_bytes"] = _utf8_json_len(response)
+    return response
 
 
 # --- Micro Router ---
@@ -5557,7 +6847,10 @@ def post_route(pattern):
 
 @get_route(r'/api/macro/analyze_context')
 def route_macro_analyze_context(self, match, params):
-    ea = parse_ea(params.get("ea", ["0"])[0])
+    ea_raw = params.get("ea", [None])[0]
+    if ea_raw is None or not ea_raw.strip():
+        raise ValueError("ea is required")
+    ea = parse_ea(ea_raw)
     self.send_json(get_analyze_context(ea))
 
 class Ph4ntomUIHooks(ida_kernwin.UI_Hooks):
@@ -5762,7 +7055,7 @@ def route_do_get_2(self, match, params):
     lim_raw = params.get('limit', [None])[0]
     start_raw = params.get('start', [None])[0]
     end_raw = params.get('end', [None])[0]
-    refresh = params.get('refresh', ['0'])[0] in ('1', 'true', 'True')
+    refresh = _param_bool(params, 'refresh', False)
     offset = int(off_raw) if off_raw is not None else 0
     limit = int(lim_raw) if lim_raw is not None else None
     start_ea = parse_ea(start_raw) if start_raw is not None else None
@@ -5906,7 +7199,7 @@ def route_do_get_21(self, match, params):
         cnt = int(cnt_raw) if cnt_raw is not None else None
         self.send_json(get_disasm(ea, end_ea=end_ea, count=cnt))
     elif action == 'xrefs-to':
-        exact = params.get('exact', ['0'])[0] in ('1', 'true', 'True')
+        exact = _param_bool(params, 'exact', False)
         filt = params.get('filter', [None])[0]
         start_raw = params.get('start', [None])[0]
         end_raw = params.get('end', [None])[0]
@@ -5990,7 +7283,9 @@ def route_do_get_27(self, match, params):
 
 @get_route(r'/api/disasm-range')
 def route_do_get_disasm_range(self, match, params):
-    start_raw = params.get('start', params.get('ea', ['0']))[0]
+    start_raw = params.get('start', params.get('ea', [None]))[0]
+    if start_raw is None or not start_raw.strip():
+        raise ValueError("start or ea is required")
     end_raw = params.get('end', [None])[0]
     cnt_raw = params.get('count', [100])[0]
     start_ea = parse_ea(start_raw)
@@ -6004,8 +7299,8 @@ def route_do_get_28(self, match, params):
 @get_route(r'/api/dbg/regs')
 def route_do_get_29(self, match, params):
     tid_raw = params.get('tid', [None])[0]
-    tid = int(tid_raw) if tid_raw is not None else None
-    inc_all = params.get('all', ['0'])[0] in ('1', 'true', 'True')
+    tid = bounded_int(tid_raw, 'tid', 0, 2 ** 31 - 1) if tid_raw is not None else None
+    inc_all = _param_bool(params, 'all', False)
     self.send_json(dbg_get_regs(tid=tid, include_all=inc_all))
 
 @get_route(r'/api/dbg/threads')
@@ -6019,7 +7314,7 @@ def route_do_get_31(self, match, params):
 @get_route(r'/api/dbg/memory/.*')
 def route_do_get_32(self, match, params):
     parts = match.string.split('/')
-    if len(parts) >= 6:
+    if len(parts) == 6:
         self.send_json(dbg_read_mem(parse_ea(parts[4]), int(parts[5])))
     else:
         self.send_error_json('Use /api/dbg/memory/<ea>/<size>')
@@ -6067,8 +7362,8 @@ def route_do_get_37(self, match, params):
 @get_route(r'/api/classes')
 def route_do_get_classes(self, match, params):
     filt = params.get('filter', [None])[0]
-    toplevel = params.get('toplevel', ['0'])[0] in ('1', 'true', 'True')
-    hidden = params.get('hidden', ['0'])[0] in ('1', 'true', 'True')
+    toplevel = _param_bool(params, 'toplevel', False)
+    hidden = _param_bool(params, 'hidden', False)
     self.send_json(get_classes_api(filter_pattern=filt, toplevel_only=toplevel, include_hidden=hidden))
 
 @get_route(r'/api/class/.*')
@@ -6077,8 +7372,8 @@ def route_do_get_class_details(self, match, params):
     if len(parts) == 4:
         ea_raw = params.get('ea', [None])[0]
         ea_val = parse_ea(ea_raw) if ea_raw is not None else None
-        render = params.get('render', ['1'])[0] not in ('0', 'false', 'False')
-        no_bodies = params.get('no_bodies', ['0'])[0] in ('1', 'true', 'True')
+        render = _param_bool(params, 'render', True)
+        no_bodies = _param_bool(params, 'no_bodies', False)
         self.send_json(get_class_details_api(unquote(parts[3]), ea=ea_val, render=render, no_bodies=no_bodies))
     else:
         self.send_error_json('Use /api/class/<name>')
@@ -6170,7 +7465,12 @@ def _param_bool(params, key, default=False):
     raw = params.get(key, [None])[0]
     if raw is None:
         return default
-    return raw.strip().lower() in ('1', 'true', 'yes', 'on')
+    norm = raw.strip().lower()
+    if norm in ('1', 'true', 'yes', 'on'):
+        return True
+    if norm in ('0', 'false', 'no', 'off'):
+        return False
+    raise ValueError(f"{key} must be a boolean query flag ('0', '1', 'false', or 'true')")
 
 
 @get_route(r'/api/struct-field-xrefs')
@@ -6208,11 +7508,9 @@ def route_do_get_session(self, match, params):
 
 @post_route(r'/api/patch-asm')
 def route_do_post_patch_asm(self, match, data):
-    if data.get('ea') in (None, ''):
-        raise ValueError("ea is required")
     self.send_json(patch_asm_api(
-        parse_ea(data['ea']), data.get('assembly', ''),
-        nop_pad=data.get('nop_pad', False), dry_run=data.get('dry_run', False),
+        _require_ea(data), data.get('assembly', ''),
+        nop_pad=_field_bool(data, 'nop_pad', False), dry_run=_field_bool(data, 'dry_run', False),
     ))
 
 
@@ -6228,7 +7526,7 @@ def route_do_post_cache_clear(self, match, data):
 
 @post_route(r'/api/session/close')
 def route_do_post_session_close(self, match, data):
-    self.send_json(close_session_api(save=data.get('save', True)))
+    self.send_json(close_session_api(save=_field_bool(data, 'save', True)))
 
 
 @post_route(r'/api/batch')
@@ -6254,8 +7552,9 @@ def route_do_post_1(self, match, data):
             return
         self.send_json(rename_function(ea, name))
     elif action == 'comment':
-        comment = data.get('comment', '')
-        self.send_json(set_function_comment(ea, comment))
+        if 'comment' not in data or data['comment'] is None:
+            raise ValueError("comment is required")
+        self.send_json(set_function_comment(ea, data['comment'], repeatable=_field_bool(data, 'repeatable', True)))
     elif action == 'lvar-rename':
         old = data.get('old')
         new = data.get('new')
@@ -6272,7 +7571,9 @@ def route_do_post_1(self, match, data):
     elif action == 'lvar-set-type':
         self.send_json(set_lvar_type_api(ea, data.get('var', ''), data.get('type', '')))
     elif action == 'lvar-comment':
-        self.send_json(set_lvar_comment_api(ea, data.get('var', ''), data.get('comment', '')))
+        if 'comment' not in data or data['comment'] is None:
+            raise ValueError("comment is required")
+        self.send_json(set_lvar_comment_api(ea, data.get('var', ''), data['comment']))
     else:
         self.send_error_json(f'Unknown POST action: {action}')
 
@@ -6282,7 +7583,7 @@ def route_do_post_2(self, match, data):
     if not definition:
         self.send_error_json("Missing 'definition' field")
         return
-    self.send_json(create_struct(definition))
+    self.send_json(create_struct(definition, replace=_field_bool(data, 'replace', False)))
 
 @post_route(r'/api/struct/add-member')
 def route_do_post_3(self, match, data):
@@ -6305,8 +7606,9 @@ def route_do_post_4(self, match, data):
 def route_do_post_5(self, match, data):
     en = data.get('enum')
     mn = data.get('member')
-    val = data.get('value', 0)
-    self.send_json(add_enum_member_api(en, mn, val))
+    if 'value' not in data or data['value'] is None:
+        raise ValueError("value is required")
+    self.send_json(add_enum_member_api(en, mn, data['value']))
 
 @post_route(r'/api/save')
 def route_do_post_6(self, match, data):
@@ -6314,60 +7616,70 @@ def route_do_post_6(self, match, data):
 
 @post_route(r'/api/make-func')
 def route_do_post_7(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
-    self.send_json(make_function(ea))
+    self.send_json(make_function(_require_ea(data)))
 
 @post_route(r'/api/delete-func')
 def route_do_post_8(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
-    self.send_json(delete_function(ea))
+    self.send_json(delete_function(_require_ea(data)))
 
 @post_route(r'/api/set-color')
 def route_do_post_9(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
-    color = int(data.get('color', '0'), 16) if isinstance(data.get('color'), str) else data.get('color', 0)
+    ea = _require_ea(data)
+    raw_color = _require_field(data, 'color')
+    if isinstance(raw_color, str):
+        if '\x00' in raw_color:
+            raise ValueError("color must not contain NUL bytes")
+        s_col = raw_color.strip()
+        color = int(s_col, 0) if s_col.lower().startswith('0x') else int(s_col, 16)
+    else:
+        color = raw_color
     self.send_json(set_color(ea, color))
 
 @post_route(r'/api/decompile-batch')
 def route_do_post_10(self, match, data):
-    ea_list = [parse_ea(e) for e in data.get('addresses', [])]
-    out_path = data.get('output_path') or data.get('output')
+    raw_addresses = data.get('addresses', [])
+    if not isinstance(raw_addresses, list) or len(raw_addresses) > 256:
+        raise ValueError("addresses must be a JSON array of at most 256 items")
+    ea_list = [parse_ea(e) for e in raw_addresses]
+    out_path = data['output_path'] if 'output_path' in data else data.get('output')
     fmt = data.get('format', 'json')
     self.send_json(decompile_batch(ea_list, output_path=out_path, fmt=fmt))
 
 @post_route(r'/api/vtable/create-struct')
 def route_do_post_vtable_create_struct(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
+    ea = _require_ea(data)
     self.send_json(create_vtable_struct_api(ea, name=data.get('name'), max_entries=data.get('max_entries', 64)))
 
 @post_route(r'/api/patch-bytes')
 def route_do_post_11(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
+    ea = _require_ea(data)
     self.send_json(patch_bytes_at(ea, data.get('bytes', '')))
 
 @post_route(r'/api/make-code')
 def route_do_post_12(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
+    ea = _require_ea(data)
     self.send_json(make_code_at(ea, data.get('size', 0)))
 
 @post_route(r'/api/make-data')
 def route_do_post_13(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
+    ea = _require_ea(data)
     self.send_json(make_data_at(ea, data.get('size', 4)))
 
 @post_route(r'/api/undefine')
 def route_do_post_14(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
+    ea = _require_ea(data)
     self.send_json(undefine_range(ea, data.get('size', 1)))
 
 @post_route(r'/api/set-name')
 def route_do_post_15(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
-    self.send_json(set_name_at(ea, data.get('name', '')))
+    ea = _require_ea(data)
+    if 'name' not in data:
+        raise ValueError("name is required")
+    self.send_json(set_name_at(ea, data['name']))
 
 @post_route(r'/api/apply-struct')
 def route_do_post_16(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
+    ea = _require_ea(data)
     self.send_json(apply_struct_at(ea, data.get('struct', '')))
 
 @post_route(r'/api/delete-struct')
@@ -6380,12 +7692,12 @@ def route_do_post_18(self, match, data):
 
 @post_route(r'/api/add-bookmark')
 def route_do_post_19(self, match, data):
-    ea = parse_ea(data.get('ea', '0'))
+    ea = _require_ea(data)
     self.send_json(add_bookmark_api(ea, data.get('description', ''), data.get('slot', -1)))
 
 @post_route(r'/api/delete-bookmark')
 def route_do_post_20(self, match, data):
-    self.send_json(delete_bookmark_api(data.get('slot', 0)))
+    self.send_json(delete_bookmark_api(_require_field(data, 'slot')))
 
 @post_route(r'/api/import-header')
 def route_do_post_21(self, match, data):
@@ -6393,8 +7705,12 @@ def route_do_post_21(self, match, data):
 
 @post_route(r'/api/reanalyze')
 def route_do_post_22(self, match, data):
-    s = parse_ea(data.get('start', '0'))
-    e = parse_ea(data.get('end', '0'))
+    s_raw = data.get('start') if 'start' in data else data.get('start_ea')
+    e_raw = data.get('end') if 'end' in data else data.get('end_ea')
+    if s_raw in (None, '') or e_raw in (None, ''):
+        raise ValueError("Both 'start' and 'end' addresses are required")
+    s = parse_ea(s_raw)
+    e = parse_ea(e_raw)
     self.send_json(reanalyze_range(s, e))
 
 @post_route(r'/api/exec')
@@ -6420,8 +7736,9 @@ def route_do_post_24(self, match, data):
     ea = parse_ea(parts[3])
     action = parts[4]
     if action == 'comment':
-        comment = data.get('comment', '')
-        self.send_json(set_address_comment(ea, comment))
+        if 'comment' not in data or data['comment'] is None:
+            raise ValueError("comment is required")
+        self.send_json(set_address_comment(ea, data['comment'], repeatable=_field_bool(data, 'repeatable', False)))
     else:
         self.send_error_json(f'Unknown action: {action}')
 
@@ -6439,15 +7756,19 @@ def route_do_post_27(self, match, data):
 
 @post_route(r'/api/segment/create')
 def route_do_post_28(self, match, data):
-    self.send_json(create_segment_api(parse_ea(data.get('start', '0')), parse_ea(data.get('end', '0')), data.get('name', 'seg'), data.get('class', 'DATA'), data.get('bitness', 2)))
+    s_raw = data.get('start') if 'start' in data else data.get('start_ea')
+    e_raw = data.get('end') if 'end' in data else data.get('end_ea')
+    if s_raw in (None, '') or e_raw in (None, ''):
+        raise ValueError("Both 'start' and 'end' addresses are required")
+    self.send_json(create_segment_api(parse_ea(s_raw), parse_ea(e_raw), data.get('name', 'seg'), data.get('class', 'DATA'), data.get('bitness', 2)))
 
 @post_route(r'/api/segment/delete')
 def route_do_post_29(self, match, data):
-    self.send_json(delete_segment_api(parse_ea(data.get('ea', '0'))))
+    self.send_json(delete_segment_api(_require_ea(data)))
 
 @post_route(r'/api/segment/set-attrs')
 def route_do_post_30(self, match, data):
-    self.send_json(set_segment_attrs_api(parse_ea(data.get('ea', '0')), data))
+    self.send_json(set_segment_attrs_api(_require_ea(data), data))
 
 @post_route(r'/api/undo')
 def route_do_post_31(self, match, data):
@@ -6459,7 +7780,7 @@ def route_do_post_32(self, match, data):
 
 @post_route(r'/api/navigate')
 def route_do_post_33(self, match, data):
-    self.send_json(navigate_to(parse_ea(data.get('ea', '0'))))
+    self.send_json(navigate_to(_require_ea(data)))
 
 @post_route(r'/api/dbg/start')
 def route_do_post_34(self, match, data):
@@ -6467,7 +7788,7 @@ def route_do_post_34(self, match, data):
 
 @post_route(r'/api/dbg/attach')
 def route_do_post_35(self, match, data):
-    self.send_json(dbg_attach_process(data.get('pid', 0)))
+    self.send_json(dbg_attach_process(data.get('pid')))
 
 @post_route(r'/api/dbg/detach')
 def route_do_post_36(self, match, data):
@@ -6475,46 +7796,55 @@ def route_do_post_36(self, match, data):
 
 @post_route(r'/api/dbg/breakpoint')
 def route_do_post_37(self, match, data):
-    target_ea = parse_ea(data.get('ea', '0'))
-    act = str(data.get('action') or '').strip().lower()
-    mode_val = str(data.get('mode') or 'exec').strip().lower()
-    if data.get('delete') or act == 'delete' or mode_val == 'delete':
+    target_ea = _require_ea(data)
+    delete_flag = _field_bool(data, 'delete', False)
+    raw_action = data.get('action')
+    if raw_action is not None and (not isinstance(raw_action, str) or len(raw_action) > 64 or '\x00' in raw_action):
+        raise ValueError("action must be a string without NUL bytes")
+    raw_mode = data.get('mode', 'exec')
+    if raw_mode is not None and (not isinstance(raw_mode, str) or len(raw_mode) > 64 or '\x00' in raw_mode):
+        raise ValueError("mode must be a string without NUL bytes")
+    act = (raw_action or '').strip().lower()
+    mode_val = (raw_mode or 'exec').strip().lower()
+    if delete_flag or act == 'delete' or mode_val == 'delete':
         self.send_json(dbg_del_bp(target_ea))
         return
     if act in ('disable', 'enable'):
         self.send_json(dbg_toggle_bp(target_ea, enable=(act == 'enable')))
         return
+    if act and act not in _VALID_BP_ACTIONS:
+        raise ValueError("action must be 'stop', 'log_and_continue', 'enable', 'disable', or 'delete'")
     self.send_json(dbg_set_bp(
         target_ea,
-        hardware=data.get('hardware', False),
-        mode=data.get('mode', 'exec'),
-        size=data.get('size', 1),
-        condition=data.get('condition', ''),
-        elang=data.get('elang', 'Python'),
-        pass_count=data.get('pass_count', 0),
-        trace_only=data.get('trace_only', False),
-        enabled=data.get('enabled', True),
+        hardware=_field_bool(data, 'hardware', False),
+        mode=raw_mode,
+        size=1 if 'size' not in data else data['size'],
+        condition='' if 'condition' not in data else data['condition'],
+        elang='Python' if 'elang' not in data else data['elang'],
+        pass_count=0 if 'pass_count' not in data else data['pass_count'],
+        trace_only=_field_bool(data, 'trace_only', False),
+        enabled=_field_bool(data, 'enabled', True),
         tid=data.get('tid'),
-        action=data.get('action'),
-        auto_continue=data.get('auto_continue', False),
+        action=raw_action,
+        auto_continue=_field_bool(data, 'auto_continue', False),
         log_regs=data.get('log_regs'),
     ))
 
 @post_route(r'/api/dbg/del-breakpoint')
 def route_do_post_38(self, match, data):
-    self.send_json(dbg_del_bp(parse_ea(data.get('ea', '0'))))
+    self.send_json(dbg_del_bp(_require_ea(data)))
 
 @post_route(r'/api/dbg/step-into')
 def route_do_post_39(self, match, data):
-    self.send_json(dbg_step_into_api(wait=data.get('wait', False), timeout=data.get('timeout', 5)))
+    self.send_json(dbg_step_into_api(wait=_field_bool(data, 'wait', False), timeout=5 if 'timeout' not in data else data['timeout']))
 
 @post_route(r'/api/dbg/step-over')
 def route_do_post_40(self, match, data):
-    self.send_json(dbg_step_over_api(wait=data.get('wait', False), timeout=data.get('timeout', 5)))
+    self.send_json(dbg_step_over_api(wait=_field_bool(data, 'wait', False), timeout=5 if 'timeout' not in data else data['timeout']))
 
 @post_route(r'/api/dbg/continue')
 def route_do_post_41(self, match, data):
-    self.send_json(dbg_continue_api(wait=data.get('wait', False), timeout=data.get('timeout', 5)))
+    self.send_json(dbg_continue_api(wait=_field_bool(data, 'wait', False), timeout=5 if 'timeout' not in data else data['timeout']))
 
 @post_route(r'/api/dbg/pause')
 def route_do_post_42(self, match, data):
@@ -6522,20 +7852,24 @@ def route_do_post_42(self, match, data):
 
 @post_route(r'/api/dbg/write-memory')
 def route_do_post_43(self, match, data):
-    self.send_json(dbg_write_mem(parse_ea(data.get('ea', '0')), data.get('bytes', '')))
+    self.send_json(dbg_write_mem(_require_ea(data), data.get('bytes', '')))
 
 @post_route(r'/api/decompiler/timeout')
 def route_do_post_decomp_timeout(self, match, data):
-    if 'timeout_ms' in data and 'seconds' not in data:
+    has_sec = 'seconds' in data and data['seconds'] is not None
+    has_ms = 'timeout_ms' in data and data['timeout_ms'] is not None
+    if not has_sec and not has_ms:
+        raise ValueError("seconds or timeout_ms is required")
+    if has_ms and not has_sec:
         self.send_json(set_decompiler_timeout_api(timeout_ms=data.get('timeout_ms')))
     else:
-        self.send_json(set_decompiler_timeout_api(seconds=data.get('seconds', 0)))
+        self.send_json(set_decompiler_timeout_api(seconds=data.get('seconds')))
 
 @post_route(r'/api/dbg/load')
 def route_do_post_dbg_load(self, match, data):
     self.send_json(dbg_load_backend(
         data.get('name', ''),
-        use_remote=data.get('remote', False),
+        use_remote=_field_bool(data, 'remote', False),
         hostname=data.get('host', ''),
         port=data.get('port', 0),
         password=data.get('password', ''),
@@ -6547,59 +7881,73 @@ def route_do_post_dbg_exit(self, match, data):
 
 @post_route(r'/api/dbg/step-out')
 def route_do_post_dbg_step_out(self, match, data):
-    self.send_json(dbg_step_out_api(wait=data.get('wait', False), timeout=data.get('timeout', 5)))
+    self.send_json(dbg_step_out_api(wait=_field_bool(data, 'wait', False), timeout=5 if 'timeout' not in data else data['timeout']))
 
 @post_route(r'/api/dbg/run-to')
 def route_do_post_dbg_run_to(self, match, data):
     self.send_json(dbg_run_to_api(
-        parse_ea(data.get('ea', '0')),
-        pid=data.get('pid', -1),
-        tid=data.get('tid', 0),
-        wait=data.get('wait', False),
-        timeout=data.get('timeout', 5),
+        _require_ea(data),
+        pid=-1 if 'pid' not in data else data['pid'],
+        tid=0 if 'tid' not in data else data['tid'],
+        wait=_field_bool(data, 'wait', False),
+        timeout=5 if 'timeout' not in data else data['timeout'],
     ))
 
 @post_route(r'/api/dbg/wait')
 def route_do_post_dbg_wait(self, match, data):
     self.send_json(dbg_wait_event(
-        timeout=data.get('timeout', 5),
-        resume=bool(data.get('resume', False)),
-        wait_for_suspend=bool(data.get('wait_for_suspend', True)),
-        silent=bool(data.get('silent', True)),
+        timeout=5 if 'timeout' not in data else data['timeout'],
+        resume=_field_bool(data, 'resume', False),
+        wait_for_suspend=_field_bool(data, 'wait_for_suspend', True),
+        silent=_field_bool(data, 'silent', True),
         wfne=data.get('wfne'),
     ))
 
 @post_route(r'/api/dbg/set-reg')
 def route_do_post_dbg_set_reg(self, match, data):
-    reg_name = data.get('reg') or data.get('name') or ''
-    self.send_json(dbg_set_reg(reg_name, data.get('value', 0), tid=data.get('tid')))
+    if 'reg' in data:
+        reg_name = data['reg']
+    elif 'name' in data:
+        reg_name = data['name']
+    else:
+        raise ValueError("reg is required")
+    val = _require_field(data, 'value')
+    self.send_json(dbg_set_reg(reg_name, val, tid=data.get('tid')))
 
 @post_route(r'/api/dbg/watchpoint')
 def route_do_post_dbg_watchpoint(self, match, data):
+    wp_mode = data.get('mode', 'rw')
+    if not isinstance(wp_mode, str) or wp_mode.strip().lower() not in ('write', 'w', 'read', 'r', 'rw', 'rdwr', 'readwrite'):
+        raise ValueError("Watchpoint mode must be 'r', 'w', or 'rw'")
     self.send_json(dbg_set_bp(
-        parse_ea(data.get('ea', '0')),
+        _require_ea(data),
         hardware=True,
-        mode=data.get('mode', 'rw'),
-        size=data.get('size', 4),
-        condition=data.get('condition', ''),
-        elang=data.get('elang', 'Python'),
-        pass_count=data.get('pass_count', 0),
-        trace_only=data.get('trace_only', False),
-        enabled=data.get('enabled', True),
+        mode=wp_mode,
+        size=4 if 'size' not in data else data['size'],
+        condition='' if 'condition' not in data else data['condition'],
+        elang='Python' if 'elang' not in data else data['elang'],
+        pass_count=0 if 'pass_count' not in data else data['pass_count'],
+        trace_only=_field_bool(data, 'trace_only', False),
+        enabled=_field_bool(data, 'enabled', True),
         tid=data.get('tid'),
         action=data.get('action'),
-        auto_continue=data.get('auto_continue', False),
+        auto_continue=_field_bool(data, 'auto_continue', False),
         log_regs=data.get('log_regs'),
     ))
 
 @post_route(r'/api/dbg/toggle-breakpoint')
 def route_do_post_dbg_toggle_bp(self, match, data):
-    self.send_json(dbg_toggle_bp(parse_ea(data.get('ea', '0')), enable=data.get('enable', data.get('enabled', True))))
+    target_ea = _require_ea(data)
+    if 'enable' in data:
+        en = _req_bool(data['enable'], 'enable')
+    else:
+        en = _field_bool(data, 'enabled', True)
+    self.send_json(dbg_toggle_bp(target_ea, enable=en))
 
 @post_route(r'/api/dbg/update-breakpoint')
 def route_do_post_dbg_update_bp(self, match, data):
     self.send_json(dbg_update_bp(
-        parse_ea(data.get('ea', '0')),
+        _require_ea(data),
         condition=data.get('condition'),
         elang=data.get('elang'),
         pass_count=data.get('pass_count'),
@@ -6615,27 +7963,32 @@ def route_do_post_dbg_update_bp(self, match, data):
 
 @post_route(r'/api/dbg/breakpoints/export')
 def route_do_post_dbg_bps_export(self, match, data):
-    self.send_json(dbg_export_bps(output_path=data.get('output_path') or data.get('save_path') or data.get('output')))
+    out_p = data['output_path'] if 'output_path' in data else (data['save_path'] if 'save_path' in data else data.get('output'))
+    if out_p is not None and not isinstance(out_p, str):
+        raise ValueError("output_path must be a string")
+    self.send_json(dbg_export_bps(output_path=out_p))
 
 @post_route(r'/api/dbg/breakpoints/import')
 def route_do_post_dbg_bps_import(self, match, data):
+    in_p = data['input_path'] if 'input_path' in data else (data['load_path'] if 'load_path' in data else data.get('path'))
     self.send_json(dbg_import_bps(
         breakpoints=data.get('breakpoints', []),
-        input_path=data.get('input_path') or data.get('load_path') or data.get('path'),
-        clear_existing=data.get('clear_existing', False),
+        input_path=in_p,
+        clear_existing=_field_bool(data, 'clear_existing', False),
     ))
 
 @post_route(r'/api/dbg/evidence')
 def route_do_post_dbg_evidence(self, match, data):
+    out_p = data['output_path'] if 'output_path' in data else (data['save_path'] if 'save_path' in data else data.get('output'))
     self.send_json(capture_evidence_api(
         ea=data.get('ea'),
         memory_ranges=data.get('memory_ranges'),
-        output_path=data.get('output_path') or data.get('save_path') or data.get('output'),
-        stack_bytes=data.get('stack_bytes', 128),
+        output_path=out_p,
+        stack_bytes=128 if 'stack_bytes' not in data else data['stack_bytes'],
         notes=data.get('notes'),
-        include_stack=bool(data.get('include_stack', True)),
-        include_modules=bool(data.get('include_modules', True)),
-        include_breakpoints=bool(data.get('include_breakpoints', True)),
+        include_stack=_field_bool(data, 'include_stack', True),
+        include_modules=_field_bool(data, 'include_modules', True),
+        include_breakpoints=_field_bool(data, 'include_breakpoints', True),
     ))
 
 @post_route(r'/api/dbg/refresh-memory')
@@ -6650,16 +8003,20 @@ def route_do_post_dbg_search_mem(self, match, data):
         data.get('pattern', ''),
         start_ea=parse_ea(start_raw) if start_raw is not None else None,
         end_ea=parse_ea(end_raw) if end_raw is not None else None,
-        max_results=data.get('max_results', 100),
+        max_results=100 if 'max_results' not in data else data['max_results'],
     ))
 
 @post_route(r'/api/dbg/thread-action')
 def route_do_post_dbg_thread_action(self, match, data):
-    self.send_json(dbg_thread_control(data.get('tid', 0), data.get('action', 'select')))
+    self.send_json(dbg_thread_control(_require_field(data, 'tid'), data.get('action', 'select')))
 
 @post_route(r'/api/dbg/trace/configure')
 def route_do_post_dbg_trace_config(self, match, data):
     self.send_json(dbg_configure_trace_api(
+        mode=data.get('mode'),
+        enabled=_field_bool(data, 'enabled', True),
+        trace_size=data.get('trace_size'),
+        options=data.get('options'),
         insn=data.get('insn'),
         func=data.get('func'),
         bblk=data.get('bblk'),
@@ -6673,9 +8030,7 @@ def route_do_post_dbg_trace_clear(self, match, data):
 
 @post_route(r'/api/dbg/exceptions')
 def route_do_post_dbg_exceptions(self, match, data):
-    code_val = data.get('code', 0)
-    if isinstance(code_val, str):
-        code_val = int(code_val, 0)
+    code_val = _require_field(data, 'code')
     self.send_json(dbg_configure_exception_api(
         code_val,
         name=data.get('name'),
@@ -6683,7 +8038,8 @@ def route_do_post_dbg_exceptions(self, match, data):
         Break=data.get('break'),
         handle=data.get('handle'),
         msg=data.get('msg'),
-        save_to_idb=data.get('save', True),
+        silent=data.get('silent'),
+        save_to_idb=_field_bool(data, 'save', True),
     ))
 
 @post_route(r'/api/dbg/events/clear')
@@ -6709,7 +8065,7 @@ def route_do_post_dbg_appcall(self, match, data):
         )
         return
     self.send_json(dbg_appcall_api(
-        parse_ea(data.get('ea', '0')),
+        _require_ea(data),
         proto=data.get('proto', ''),
         args=data.get('args', []),
         tid=data.get('tid'),
@@ -6794,13 +8150,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
         hosts = self.headers.get_all('Host', [])
         allowed = {f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}'}
         if len(hosts) != 1 or hosts[0] not in allowed:
+            if self.command == 'POST':
+                self._drain_declared_body(max_bytes=MAX_BODY_SIZE, timeout=0.5)
             self.send_error_json('Invalid Host header', 403)
             return False
         origins = self.headers.get_all('Origin', [])
         if len(origins) > 1 or (origins and not self._is_local_origin(origins[0])):
+            if self.command == 'POST':
+                self._drain_declared_body(max_bytes=MAX_BODY_SIZE, timeout=0.5)
             self.send_error_json('Origin is not allowed', 403)
             return False
-        if not self.path.startswith('/api/') or self.path.startswith('//'):
+        if (not self.path.startswith('/api/') or self.path.startswith('//')
+                or '\x00' in self.path or '\x00' in unquote(self.path)):
+            if self.command == 'POST':
+                self._drain_declared_body(max_bytes=MAX_BODY_SIZE, timeout=0.5)
             self.send_error_json('Invalid API request target', 400)
             return False
         return True
@@ -6809,6 +8172,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._authenticated = False
         auth = self.headers.get_all('Authorization', [])
         if len(auth) > 1:
+            if self.command == 'POST':
+                self._drain_declared_body(max_bytes=MAX_BODY_SIZE, timeout=0.5)
             self.send_error_json('Ambiguous Authorization header', 401)
             return False
         if not AUTH_ENABLED:
@@ -6820,6 +8185,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return True
         if self.command == 'GET' and urlparse(self.path).path.rstrip('/') in ('/api/ping', '/api/schema'):
             return True
+        if self.command == 'POST':
+            self._drain_declared_body(max_bytes=MAX_BODY_SIZE, timeout=0.5)
         self.send_error_json('Unauthorized. Supply the session bearer token.', 401)
         return False
 
@@ -6848,7 +8215,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     handler(self, match, data)
                 except PermissionError as exc:
                     self.send_error_json(str(exc), 403)
-                except (ValueError, TypeError, KeyError) as exc:
+                except (ValueError, TypeError, KeyError, OverflowError) as exc:
                     self.send_error_json(str(exc), 400)
                 except Exception as exc:
                     try:
@@ -6913,14 +8280,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
         lengths = self.headers.get_all('Content-Length', [])
         if len(lengths) != 1 or self.headers.get_all('Transfer-Encoding'):
             self.send_error_json('One Content-Length and no Transfer-Encoding are required')
+            self._graceful_close_after_early_error()
             return
         try:
             content_length = int(lengths[0])
         except ValueError:
             self.send_error_json('Invalid Content-Length')
+            self._graceful_close_after_early_error()
             return
         if not 0 <= content_length <= MAX_BODY_SIZE:
             self.send_error_json('Request body size is outside the allowed range', 413 if content_length > MAX_BODY_SIZE else 400)
+            self._graceful_close_after_early_error()
             return
         content_types = self.headers.get_all('Content-Type', [])
         if len(content_types) != 1 or content_types[0].split(';', 1)[0].strip().lower() != 'application/json':
@@ -6951,16 +8321,56 @@ class BridgeHandler(BaseHTTPRequestHandler):
         finally:
             _note_request_end()
 
-    def _drain_declared_body(self):
+    def _drain_declared_body(self, max_bytes=MAX_BODY_SIZE, timeout=0.5):
         """Read a bounded declared body before an early error so Windows does not reset the socket."""
+        prev_timeout = None
         try:
             lengths = self.headers.get_all('Content-Length', [])
             if len(lengths) == 1 and not self.headers.get_all('Transfer-Encoding'):
                 length = int(lengths[0])
-                if 0 < length <= MAX_BODY_SIZE:
-                    self.rfile.read(length)
+                if 0 < length <= max_bytes:
+                    deadline = _time.monotonic() + (timeout or 0.5)
+                    if timeout is not None:
+                        prev_timeout = self.connection.gettimeout()
+                        self.connection.settimeout(min(timeout, 0.25))
+                    remaining = length
+                    while remaining > 0 and _time.monotonic() < deadline:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
         except (OSError, ValueError):
             pass
+        finally:
+            if prev_timeout is not None:
+                try:
+                    self.connection.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def _graceful_close_after_early_error(self, max_bytes=MAX_BODY_SIZE, timeout=0.25):
+        """Flush error response, half-close write side, and drain buffered stream bytes to prevent Winsock TCP RST."""
+        prev_timeout = None
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            prev_timeout = self.connection.gettimeout()
+            self.connection.settimeout(0.05)
+            deadline = _time.monotonic() + timeout
+            drained = 0
+            while drained < max_bytes and _time.monotonic() < deadline:
+                chunk = self.connection.recv(65536)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        finally:
+            if prev_timeout is not None:
+                try:
+                    self.connection.settimeout(prev_timeout)
+                except OSError:
+                    pass
 
 
 def _strict_object(pairs):
@@ -7150,7 +8560,7 @@ def list_instances_api():
                     _write_private_file_atomic(reg_path, json.dumps(pruned, indent=2, ensure_ascii=False).encode("utf-8"))
                 except Exception:
                     pass
-            for _, item in sorted(pruned.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0):
+            for _, item in sorted(pruned.items(), key=lambda kv: int(kv[0]) if (str(kv[0]).isascii() and str(kv[0]).isdigit()) else 0):
                 instances.append(item)
         except Exception:
             pass
@@ -7308,6 +8718,7 @@ class Ph4ntomPlugin(ida_idaapi.plugin_t):
     def init(self):
         print("[ph4ntom] Plugin loaded. Press Ctrl+Shift+A to toggle server.")
         if _env_flag('IDA_BRIDGE_AUTOSTART'):
+            os.environ.pop('IDA_BRIDGE_AUTOSTART', None)
             start_server()
         return ida_idaapi.PLUGIN_KEEP
 
@@ -7319,6 +8730,9 @@ class Ph4ntomPlugin(ida_idaapi.plugin_t):
 
     def term(self):
         stop_server()
+
+import atexit as _atexit
+_atexit.register(stop_server)
 
 def PLUGIN_ENTRY():
     return Ph4ntomPlugin()

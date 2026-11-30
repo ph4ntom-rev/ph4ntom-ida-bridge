@@ -127,7 +127,7 @@ def _int_record(value: int, size: Optional[int]) -> Dict[str, Any]:
 
 
 def convert_one(raw: Value, size: Optional[int] = None) -> Dict[str, Any]:
-    if size is not None and size not in _WIDTHS:
+    if isinstance(size, bool) or (size is not None and size not in _WIDTHS):
         raise ValueError(f"size must be one of {', '.join(map(str, _WIDTHS))} (bytes)")
     parsed = _parse(raw)
     kind = parsed["kind"]
@@ -177,8 +177,12 @@ def convert_values(values: Union[Value, List[Value]], size: Optional[int] = None
     items = values if isinstance(values, list) else [values]
     if not 1 <= len(items) <= MAX_VALUES:
         raise ValueError(f"Provide 1 to {MAX_VALUES} values")
+    if isinstance(size, bool):
+        raise ValueError(f"size must be one of {', '.join(map(str, _WIDTHS))} (bytes)")
     if size == 0:
         size = None
+    elif size is not None and size not in _WIDTHS:
+        raise ValueError(f"size must be one of {', '.join(map(str, _WIDTHS))} (bytes)")
     results = []
     for raw in items:
         try:

@@ -392,6 +392,8 @@ class BridgeClient:
     def _validated_registry_token_path(raw_path: Any) -> Optional[str]:
         if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
             return None
+        from core.secure_fs import _expand_win32_long_path
+
         candidate = Path(raw_path.strip()).expanduser()
         is_junc = getattr(os.path, "isjunction", lambda _p: False)
         if candidate.is_symlink() or is_junc(str(candidate)) or is_junc(str(candidate.parent)):
@@ -401,21 +403,31 @@ class BridgeClient:
         try:
             if not candidate.is_file():
                 return None
-            resolved_parent = os.path.normcase(str(candidate.parent.resolve()))
+            resolved_parent = os.path.normcase(_expand_win32_long_path(str(candidate.parent.resolve())))
             trusted_dirs = {
-                os.path.normcase(str(Path.home().resolve())),
-                os.path.normcase(str(Path(tempfile.gettempdir()).resolve())),
+                os.path.normcase(_expand_win32_long_path(str(Path.home().resolve()))),
+                os.path.normcase(_expand_win32_long_path(str(Path(tempfile.gettempdir()).resolve()))),
             }
             configured_tok = os.environ.get("IDA_BRIDGE_TOKEN_FILE")
             if configured_tok and configured_tok.strip():
                 trusted_dirs.add(
-                    os.path.normcase(str(Path(configured_tok.strip()).expanduser().resolve().parent))
+                    os.path.normcase(_expand_win32_long_path(str(Path(configured_tok.strip()).expanduser().resolve().parent)))
                 )
             if resolved_parent not in trusted_dirs:
                 return None
-            return str(candidate.resolve())
+            return _expand_win32_long_path(str(candidate.resolve()))
         except OSError:
             return None
+
+    def _probe_live_bridge(self, probe_url: str) -> bool:
+        try:
+            resp = self.session.request("GET", f"{probe_url}/api/ping", timeout=0.5, allow_redirects=False)
+            if resp.status_code != 200:
+                return False
+            body = resp.json()
+            return isinstance(body, dict) and body.get("status") == "ok" and body.get("server") == "ph4ntom-ida-bridge"
+        except Exception:
+            return False
 
     def list_instances(self) -> Dict[str, Any]:
         """Return active IDA Bridge instances from ~/.ph4ntom_ida_instances.json or /api/instances."""
@@ -425,13 +437,24 @@ class BridgeClient:
         if reg_path.is_file():
             try:
                 raw = _json.loads(reg_path.read_text(encoding="utf-8")) or {}
-                for _, item in sorted(raw.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0):
+                pruned = {}
+                dead_found = False
+                for key, item in sorted(raw.items(), key=lambda kv: int(kv[0]) if (str(kv[0]).isascii() and str(kv[0]).isdigit()) else 0):
                     if not isinstance(item, dict):
+                        dead_found = True
                         continue
                     pid = item.get("pid")
                     if pid is not None and not self._is_pid_alive(pid):
+                        dead_found = True
                         continue
+                    pruned[str(key)] = item
                     instances.append(item)
+                if dead_found:
+                    try:
+                        from core.secure_fs import write_private_file_atomic
+                        write_private_file_atomic(reg_path, _json.dumps(pruned, indent=2, ensure_ascii=False).encode("utf-8"))
+                    except OSError:
+                        pass
             except Exception:
                 pass
         if not instances:
@@ -442,10 +465,12 @@ class BridgeClient:
 
     def select_instance(self, target: Any) -> Dict[str, Any]:
         """Switch this client to target IDA instance by port (e.g. 13371), PID, or binary name."""
-        target_str = str(target).strip()
         instances = self.list_instances().get("instances", [])
+        if isinstance(target, bool) or target is None or not isinstance(target, (str, int)) or not str(target).strip():
+            return {"success": False, "error": "target must be a non-empty binary name, port, or PID", "instances": instances}
+        target_str = str(target).strip()
         chosen = None
-        if target_str.isdigit():
+        if target_str.isascii() and target_str.isdigit():
             num = int(target_str)
             for item in instances:
                 if item.get("port") == num:
@@ -457,23 +482,36 @@ class BridgeClient:
                         chosen = item
                         break
             if chosen is None and 1 <= num <= 65535:
-                chosen = {"port": num, "url": f"http://127.0.0.1:{num}"}
+                probe_url = f"http://127.0.0.1:{num}"
+                if self._probe_live_bridge(probe_url):
+                    chosen = {"port": num, "url": probe_url}
         else:
             t_low = target_str.lower()
-            for item in instances:
-                fn = (item.get("filename") or "").lower()
-                fp = (item.get("filepath") or "").lower()
-                if t_low == fn or t_low in fn or t_low in fp:
-                    chosen = item
-                    break
+            exact = [item for item in instances if (item.get("filename") or "").lower() == t_low]
+            if len(exact) > 1:
+                return {"success": False, "error": f"'{target_str}' matches several active IDA instances; use port or PID",
+                        "instances": instances}
+            if len(exact) == 1:
+                chosen = exact[0]
+            else:
+                partial = [
+                    item for item in instances
+                    if t_low in (item.get("filename") or "").lower() or t_low in (item.get("filepath") or "").lower()
+                ]
+                if len(partial) > 1:
+                    return {"success": False, "error": f"'{target_str}' matches several active IDA instances; use port or PID",
+                            "instances": instances}
+                if len(partial) == 1:
+                    chosen = partial[0]
         if chosen is None:
             return {"success": False, "error": f"No active IDA instance matching '{target_str}'", "instances": instances}
         with self._request_lock:
             new_url = self._normalize_url(chosen["url"])
-            if new_url != self.base_url:
+            valid_token_path = self._validated_registry_token_path(chosen.get("token_path"))
+            if new_url != self.base_url or valid_token_path is not None:
                 self._explicit_token = None
             self.base_url = new_url
-            valid_token_path = self._validated_registry_token_path(chosen.get("token_path"))
+            self.session.mount(self.base_url + '/api/ping', HTTPAdapter(max_retries=0))
             self._explicit_token_file = valid_token_path
             self._load_token(self.session)
         return {"success": True, "selected": chosen, "active_url": self.base_url}

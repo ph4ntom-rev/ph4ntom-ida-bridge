@@ -13,7 +13,6 @@ import shutil
 import subprocess  # nosec B404
 import sys
 import time
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -159,6 +158,14 @@ def install_plugin(
 ) -> Dict[str, Any]:
     """Preflight, stage, back up, and replace the plugin/schema as one operation."""
     plugin_dir = plugin_dir_override if plugin_dir_override is not None else _plugin_directory(ida_executable)
+    is_junc = getattr(os.path, "isjunction", lambda _p: False)
+    cur = plugin_dir.absolute()
+    while True:
+        if cur.is_symlink() or is_junc(str(cur)):
+            return {"error": f"Refusing symlink/junction plugin directory: {cur}", "success": False}
+        if cur.parent == cur:
+            break
+        cur = cur.parent
     installed = []
     unchanged = []
     pending = []
@@ -167,30 +174,44 @@ def install_plugin(
         if not source.is_file():
             return {"error": f"Required project file is missing: {source}", "success": False}
         destination = plugin_dir / source.name
-        if destination.exists() and filecmp.cmp(source, destination, shallow=False):
-            unchanged.append(str(destination))
-            continue
-        if destination.exists() and not force:
-            return {
-                "error": f"Plugin file already exists and differs: {destination}",
-                "hint": "Re-run with --force to back up and replace both files.",
-                "success": False,
-            }
+        if destination.is_symlink() or is_junc(str(destination)):
+            return {"error": f"Refusing symlink/junction plugin destination: {destination}", "success": False}
+        if destination.exists():
+            try:
+                same = filecmp.cmp(source, destination, shallow=False)
+            except PermissionError:
+                same = False
+            if same:
+                unchanged.append(str(destination))
+                continue
+            if not force:
+                return {
+                    "error": f"Plugin file already exists and differs: {destination}",
+                    "hint": "Re-run with --force to back up and replace both files.",
+                    "success": False,
+                }
         pending.append((source, destination))
     plugin_dir.mkdir(parents=True, exist_ok=True)
+    staged_files = []
     try:
-        with tempfile.TemporaryDirectory(prefix='.ph4ntom-install-', dir=plugin_dir) as staging:
-            for source, destination in pending:
-                shutil.copy2(source, Path(staging) / source.name)
-                if destination.exists():
-                    backup = destination.with_suffix(destination.suffix + '.bak')
-                    if backup.exists():
-                        backup = destination.with_suffix(destination.suffix + '.' + uuid.uuid4().hex + '.bak')
+        for source, destination in pending:
+            staged = plugin_dir / f".ph4ntom-stage-{uuid.uuid4().hex}-{source.name}.tmp"
+            staged_files.append(staged)
+            with open(source, "rb") as src_f, open(staged, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+            if destination.exists():
+                backup = destination.with_suffix(destination.suffix + '.bak')
+                if backup.is_symlink() or is_junc(str(backup)) or backup.exists():
+                    backup = destination.with_suffix(destination.suffix + '.' + uuid.uuid4().hex + '.bak')
+                try:
                     shutil.copy2(destination, backup)
                     backups[str(destination)] = str(backup)
-            for source, destination in pending:
-                os.replace(Path(staging) / source.name, destination)
-                installed.append(str(destination))
+                except PermissionError:
+                    if not force:
+                        raise
+        for (_, destination), staged in zip(pending, staged_files):
+            os.replace(staged, destination)
+            installed.append(str(destination))
     except OSError as exc:
         rollback_errors = []
         for filename in reversed(installed):
@@ -203,6 +224,13 @@ def install_plugin(
                 rollback_errors.append(str(rollback_error))
         return {'success': False, 'error': str(exc), 'backups': backups,
                 'rollback_complete': not rollback_errors, 'rollback_errors': rollback_errors}
+    finally:
+        for staged in staged_files:
+            try:
+                if staged.exists():
+                    staged.unlink()
+            except OSError:
+                pass
     return {
         "success": True,
         "plugin_directory": str(plugin_dir),
@@ -231,12 +259,24 @@ def install_skill(
     """Install the bundled ida-pro Agent Skill (SKILL.md + references/) into an agent skills root."""
     if not (SKILL_SOURCE_DIR / "SKILL.md").is_file():
         return {"error": f"Bundled skill directory not found: {SKILL_SOURCE_DIR}", "success": False}
-    skills_root = _skill_target_root(runtime, dest)
+    if dest is not None:
+        from core.secure_fs import validate_user_file_path
+
+        try:
+            skills_root = validate_user_file_path(dest)
+        except ValueError as exc:
+            return {"error": str(exc), "success": False}
+    else:
+        skills_root = _skill_target_root(runtime, dest)
     target_dir = skills_root / "ida-pro"
     is_junc = getattr(os.path, "isjunction", lambda _p: False)
-    for chk in (skills_root, target_dir):
-        if chk.is_symlink() or is_junc(str(chk)):
-            return {"error": f"Refusing symlink/junction skill destination: {chk}", "success": False}
+    cur = target_dir.absolute()
+    while True:
+        if cur.is_symlink() or is_junc(str(cur)):
+            return {"error": f"Refusing symlink/junction skill destination: {cur}", "success": False}
+        if cur.parent == cur:
+            break
+        cur = cur.parent
 
     source_files = sorted(p for p in SKILL_SOURCE_DIR.rglob("*") if p.is_file())
     pending = []
@@ -299,7 +339,9 @@ def _parse_params(values: Iterable[str]) -> Dict[str, str]:
 
 def _read_script(code: Optional[str], filename: Optional[str]) -> str:
     if filename:
-        return Path(filename).expanduser().read_text(encoding="utf-8")
+        from core.secure_fs import validate_user_file_path
+
+        return validate_user_file_path(filename).read_text(encoding="utf-8")
     if code and code != "-":
         return code
     if sys.stdin.isatty():
@@ -487,7 +529,9 @@ def _dispatch(client: BridgeClient, args: argparse.Namespace) -> Dict[str, Any]:
         if args.notes and not res.get("error") and "notes" not in res:
             res["notes"] = args.notes
         if args.save and not res.get("error") and res.get("success") is not False:
-            out_file = Path(args.save).expanduser().resolve()
+            from core.secure_fs import validate_user_file_path
+
+            out_file = validate_user_file_path(args.save)
             out_file.parent.mkdir(parents=True, exist_ok=True)
             out_file.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
             res["saved_to"] = str(out_file)
@@ -521,9 +565,12 @@ def _dispatch(client: BridgeClient, args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def _launch(args: argparse.Namespace, client: BridgeClient) -> Dict[str, Any]:
-    target = Path(args.binary).expanduser().resolve()
-    if not target.is_file():
-        return {"error": f"Binary not found: {target}", "success": False}
+    from core import headless as headless_mod
+
+    try:
+        target = headless_mod.validate_binary_path(args.binary)
+    except headless_mod.HeadlessError as exc:
+        return {"error": str(exc), "success": False}
     ida_executable = find_ida(args.ida_dir)
     if not ida_executable:
         return {"error": "IDA Pro not found. Pass --ida-dir or set IDA_DIR.", "success": False}
@@ -577,15 +624,69 @@ def _offline_command(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     if args.command == "int-convert":
         from core.int_convert import convert_values
 
-        result = convert_values(list(args.values), args.size or None)
+        result = convert_values(list(args.values), args.size)
         result["success"] = result["errors"] == 0
         return result
     return None
 
 
+_TOP_VALUE_FLAGS = ("--url", "--timeout", "--token", "--token-file")
+_TOP_BOOL_FLAGS = ("-h", "--help", "--version", "--compact")
+
+
+def _normalize_int_convert_argv(argv_list: list[str]) -> list[str]:
+    """Normalize 'int-convert' arguments so negative literals and trailing '--size' parse cleanly."""
+    i = 0
+    n = len(argv_list)
+    while i < n:
+        tok = argv_list[i]
+        if tok in _TOP_BOOL_FLAGS:
+            i += 1
+        elif tok in _TOP_VALUE_FLAGS:
+            i += 2
+        elif any(tok.startswith(flag + "=") for flag in _TOP_VALUE_FLAGS):
+            i += 1
+        elif tok.startswith("-"):
+            return argv_list
+        else:
+            break
+    if i >= n or argv_list[i] != "int-convert":
+        return argv_list
+
+    prefix = list(argv_list[:i + 1])
+    rest = argv_list[i + 1:]
+    opts: list[str] = []
+    values: list[str] = []
+    j = 0
+    while j < len(rest):
+        tok = rest[j]
+        if tok == "--":
+            values.extend(rest[j + 1:])
+            break
+        if tok in ("-h", "--help"):
+            opts.append(tok)
+            j += 1
+        elif tok == "--size" and j + 1 < len(rest):
+            opts.extend((tok, rest[j + 1]))
+            j += 2
+        elif tok == "--size":
+            opts.append(tok)
+            j += 1
+        elif tok.startswith("--size="):
+            opts.append(tok)
+            j += 1
+        else:
+            values.append(tok)
+            j += 1
+    if values:
+        return prefix + opts + ["--"] + values
+    return prefix + opts
+
+
 def main(argv: Optional[Iterable[str]] = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(_normalize_int_convert_argv(raw_argv))
     try:
         offline = _offline_command(args)
         if offline is not None:

@@ -9,15 +9,15 @@ bearer token authentication, and robust exponential backoff.
 """
 
 import json
-import os
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Any, List, Optional, Union
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from core import headless as _headless
 from core.client import BridgeClient
 from core.int_convert import convert_values
+from core.secure_fs import validate_user_file_path
 
 __version__ = "7.0.0"
 client = BridgeClient()
@@ -40,19 +40,7 @@ def _checked(result: dict) -> dict:
 
 
 def _safe_client_file_path(raw: str) -> Path:
-    p = Path(raw.strip()).expanduser()
-    low_name = p.name.lower()
-    if low_name.startswith(".ph4ntom_ida_bridge_token") or low_name == ".ph4ntom_ida_instances.json":
-        raise ValueError("Refusing to read or overwrite bridge credential/registry files")
-    is_junc = getattr(os.path, "isjunction", lambda _x: False)
-    cur = p.absolute()
-    while True:
-        if cur.is_symlink() or is_junc(str(cur)):
-            raise ValueError("Symlink or junction paths are not permitted")
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return p.resolve()
+    return validate_user_file_path(raw)
 
 
 def _component(value: object) -> str:
@@ -971,6 +959,19 @@ def capture_evidence(
         res["saved_to"] = str(out_file)
     return json.dumps(res, indent=2)
 
+def _clamped_req_timeout(raw_timeout: Any, pad: float = 5.0, cap: float = 3600.0) -> float:
+    try:
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            return float(client.timeout)
+        val = float(raw_timeout)
+        if not (val == val):  # NaN
+            return float(client.timeout)
+        bounded = max(0.0, min(cap, val))
+    except OverflowError:
+        bounded = cap
+    return max(float(client.timeout), bounded + pad)
+
+
 @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_continue(wait: bool = False, timeout: int = 5) -> str:
     """Continue process execution (resume from breakpoint/pause).
@@ -979,7 +980,7 @@ def dbg_continue(wait: bool = False, timeout: int = 5) -> str:
         wait: Wait synchronously for next debugger event and return updated CPU state
         timeout: Wait timeout in seconds when wait=True
     """
-    req_timeout = max(client.timeout, float(timeout) + 5.0) if wait else None
+    req_timeout = _clamped_req_timeout(timeout) if wait else None
     return json.dumps(_post("/api/dbg/continue", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
 
 @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
@@ -990,7 +991,7 @@ def dbg_step_into(wait: bool = False, timeout: int = 5) -> str:
         wait: Wait synchronously for step completion and return updated CPU state
         timeout: Wait timeout in seconds when wait=True
     """
-    req_timeout = max(client.timeout, float(timeout) + 5.0) if wait else None
+    req_timeout = _clamped_req_timeout(timeout) if wait else None
     return json.dumps(_post("/api/dbg/step-into", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
 
 @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
@@ -1001,7 +1002,7 @@ def dbg_step_over(wait: bool = False, timeout: int = 5) -> str:
         wait: Wait synchronously for step completion and return updated CPU state
         timeout: Wait timeout in seconds when wait=True
     """
-    req_timeout = max(client.timeout, float(timeout) + 5.0) if wait else None
+    req_timeout = _clamped_req_timeout(timeout) if wait else None
     return json.dumps(_post("/api/dbg/step-over", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
 
 @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
@@ -1012,7 +1013,7 @@ def dbg_step_out(wait: bool = False, timeout: int = 5) -> str:
         wait: Wait synchronously for return and return updated CPU state
         timeout: Wait timeout in seconds when wait=True
     """
-    req_timeout = max(client.timeout, float(timeout) + 5.0) if wait else None
+    req_timeout = _clamped_req_timeout(timeout) if wait else None
     return json.dumps(_post("/api/dbg/step-out", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
 
 @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
@@ -1024,7 +1025,7 @@ def dbg_run_to(ea: str, wait: bool = False, timeout: int = 5) -> str:
         wait: Wait synchronously until target is reached
         timeout: Wait timeout in seconds when wait=True
     """
-    req_timeout = max(client.timeout, float(timeout) + 5.0) if wait else None
+    req_timeout = _clamped_req_timeout(timeout) if wait else None
     return json.dumps(_post("/api/dbg/run-to", {"ea": ea, "wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
 
 @mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True})
@@ -1052,7 +1053,7 @@ def dbg_wait_event(
     }
     if wfne is not None:
         payload["wfne"] = wfne
-    req_timeout = max(client.timeout, float(timeout) + 5.0)
+    req_timeout = _clamped_req_timeout(timeout)
     return json.dumps(_post("/api/dbg/wait", payload, timeout=req_timeout), indent=2)
 
 @mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
@@ -1319,7 +1320,7 @@ def select_ida_instance(target: str) -> str:
     Args:
         target: Binary name substring, port number, or PID of the IDA instance to select
     """
-    return json.dumps(client.select_instance(target), indent=2)
+    return json.dumps(_checked(client.select_instance(target)), indent=2)
 
 # ─── Extended Type, Structure & Enum Tools ───────────────────────────────────
 
@@ -1656,7 +1657,7 @@ def search_instructions(
         params["start"] = start_ea
     if end_ea:
         params["end"] = end_ea
-    timeout = max(client.timeout, float(time_budget_sec) + 15.0)
+    timeout = _clamped_req_timeout(time_budget_sec, pad=15.0, cap=60.0)
     return json.dumps(_checked(client.call_api("GET", "/api/search-insn", params, timeout=timeout)), indent=2)
 
 
@@ -1673,7 +1674,7 @@ def int_convert(values: Union[int, float, str, List[Union[int, float, str]]], si
         size: Force width in bytes (1, 2, 4, 8, 16); 0 picks the smallest width that fits
     """
     try:
-        return json.dumps(convert_values(values, size or None), indent=2)
+        return json.dumps(convert_values(values, size), indent=2)
     except ValueError as exc:
         raise ToolError(json.dumps({"success": False, "error": str(exc)}))
 

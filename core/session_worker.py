@@ -42,7 +42,8 @@ def serve(plugin_path, port, label):
     tasks = queue.Queue()
     stop = threading.Event()
     loop_exited = threading.Event()
-    save_on_exit = [True]
+    read_only = bool(getattr(plugin, "READ_ONLY", False))
+    save_on_exit = [not read_only]
     kernel_thread = threading.get_ident()
 
     def executor(wrapper, write):
@@ -95,7 +96,7 @@ def serve(plugin_path, port, label):
         plugin.stop_server()
     except Exception as exc:  # pragma: no cover - best-effort shutdown
         print(f"[ph4ntom-{label}] stop_server failed: {type(exc).__name__}", flush=True)
-    return save_on_exit[0]
+    return bool(save_on_exit[0]) and not bool(getattr(plugin, "READ_ONLY", False))
 
 
 def _validated_port(raw):
@@ -143,8 +144,9 @@ def main_idat():
     import idc
 
     port = _validated_port(os.environ["IDA_BRIDGE_PORT"])
+    plugin_path = os.environ.pop("IDA_BRIDGE_PLUGIN_PATH")
     ida_auto.auto_wait()
-    save = serve(os.environ["IDA_BRIDGE_PLUGIN_PATH"], port, "idat")
+    save = serve(plugin_path, port, "idat")
     if save:
         ida_loader.save_database(None, 0)
     else:

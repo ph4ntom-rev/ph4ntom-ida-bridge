@@ -26,7 +26,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.client import BridgeClient
-from core.secure_fs import create_private_file, ensure_private_dir
+from core.secure_fs import (
+    _expand_win32_long_path,
+    create_private_file,
+    ensure_private_dir,
+    has_ntfs_ads,
+    has_trailing_dots_or_spaces,
+    has_win32_reserved_device_name,
+    is_sensitive_bridge_path,
+)
 
 HOST = "127.0.0.1"
 PORT_FIRST = 13370
@@ -173,7 +181,7 @@ def plugin_source() -> Path:
 
 
 def installed_plugin(install: Path) -> Optional[Path]:
-    """Return the plugin file IDA itself will load for GUI/idat sessions, if any."""
+    """Return a v7.0+ managed-session-capable plugin file IDA itself will load for GUI/idat sessions, if any."""
     candidates = [install / "plugins" / PLUGIN_FILENAME]
     idausr = os.environ.get("IDAUSR")
     if idausr:
@@ -182,14 +190,15 @@ def installed_plugin(install: Path) -> Optional[Path]:
         candidates.append(Path(os.environ["APPDATA"]) / "Hex-Rays" / "IDA Pro" / "plugins" / PLUGIN_FILENAME)
     else:
         candidates.append(Path.home() / ".idapro" / "plugins" / PLUGIN_FILENAME)
-    return next((c for c in candidates if c.is_file() and _readable(c)), None)
+    return next((c.resolve() for c in candidates if c.is_file() and _compatible_plugin(c)), None)
 
 
-def _readable(path: Path) -> bool:
+def _compatible_plugin(path: Path) -> bool:
     try:
         with open(path, "rb") as stream:
-            stream.read(1)
-        return True
+            data = stream.read(524288)
+        text = data.decode("utf-8", errors="replace")
+        return "IDA_BRIDGE_MANAGED_SESSION" in text and "IDA_BRIDGE_SESSION_NONCE" in text
     except OSError:
         return False
 
@@ -208,10 +217,23 @@ def list_live_instances() -> List[Dict[str, Any]]:
         raw = json.loads(path.read_text(encoding="utf-8")) or {}
     except (OSError, ValueError):
         return []
+    if not isinstance(raw, dict):
+        return []
     live = []
-    for _, item in sorted(raw.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0):
+    pruned = {}
+    dead_found = False
+    for key, item in sorted(raw.items(), key=lambda kv: int(kv[0]) if (str(kv[0]).isascii() and str(kv[0]).isdigit()) else 0):
         if isinstance(item, dict) and item.get("pid") is not None and BridgeClient._is_pid_alive(item["pid"]):
             live.append(item)
+            pruned[str(key)] = item
+        else:
+            dead_found = True
+    if dead_found:
+        try:
+            from core.secure_fs import write_private_file_atomic
+            write_private_file_atomic(path, json.dumps(pruned, indent=2, ensure_ascii=False).encode("utf-8"))
+        except OSError:
+            pass
     return live
 
 
@@ -239,7 +261,7 @@ def resolve_instance(target: Any) -> Optional[Dict[str, Any]]:
     if not text:
         return None
     live = list_live_instances()
-    if text.isdigit():
+    if text.isascii() and text.isdigit():
         number = int(text)
         for key in ("port", "pid"):
             for item in live:
@@ -289,16 +311,31 @@ def choose_free_port() -> int:
 def validate_binary_path(raw: Any) -> Path:
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or len(raw) > 4096:
         raise HeadlessError("binary_path must be a non-empty path string")
-    candidate = Path(raw.strip()).expanduser()
-    if _SENSITIVE_NAME.match(candidate.name):
+    cleaned = raw.strip()
+    if is_sensitive_bridge_path(cleaned):
+        raise HeadlessError("Refusing to open bridge credential/registry files")
+    if has_ntfs_ads(cleaned):
+        raise HeadlessError("NTFS alternate data streams are not permitted")
+    if has_trailing_dots_or_spaces(cleaned):
+        raise HeadlessError("Trailing dots or spaces in path components are not permitted")
+    if has_win32_reserved_device_name(cleaned):
+        raise HeadlessError("Windows reserved device names are not permitted")
+    candidate = Path(cleaned).expanduser()
+    long_cand = Path(_expand_win32_long_path(str(candidate)))
+    if (
+        is_sensitive_bridge_path(str(candidate))
+        or is_sensitive_bridge_path(str(long_cand))
+        or _SENSITIVE_NAME.match(candidate.name)
+        or _SENSITIVE_NAME.match(long_cand.name)
+    ):
         raise HeadlessError("Refusing to open bridge credential/registry files")
     try:
-        resolved = candidate.resolve(strict=True)
+        resolved = Path(_expand_win32_long_path(str(candidate.resolve(strict=True))))
     except (OSError, RuntimeError) as exc:
         raise HeadlessError(f"Binary not found: {candidate}") from exc
     if not resolved.is_file():
         raise HeadlessError(f"Not a regular file: {resolved}")
-    if _SENSITIVE_NAME.match(resolved.name):
+    if is_sensitive_bridge_path(str(resolved)) or _SENSITIVE_NAME.match(resolved.name):
         raise HeadlessError("Refusing to open bridge credential/registry files")
     # An absolute path never starts with '-', so it cannot be parsed as an IDA switch.
     if not resolved.is_absolute() or str(resolved).startswith("-"):
@@ -353,7 +390,8 @@ def _log_tail(path: Path, limit: int = 1500) -> str:
         return ""
 
 
-def _child_env(mode: str, port: int, idle_timeout: int, install: Path, nonce: str = "") -> Dict[str, str]:
+def _child_env(mode: str, port: int, idle_timeout: int, install: Path, nonce: str = "",
+               script_plugin: bool = False) -> Dict[str, str]:
     env = dict(os.environ)
     for key in _STRIPPED_CHILD_ENV:
         env.pop(key, None)
@@ -366,14 +404,15 @@ def _child_env(mode: str, port: int, idle_timeout: int, install: Path, nonce: st
     })
     if nonce:
         env["IDA_BRIDGE_SESSION_NONCE"] = nonce
-    if mode == "gui":
-        # The IDA-installed plugin starts the server itself in GUI sessions.
+    if mode == "gui" and not script_plugin:
+        # The IDA-installed v7+ plugin starts the server itself in GUI sessions.
         env["IDA_BRIDGE_AUTOSTART"] = "1"
     else:
-        # Headless workers start the server from session_worker.py; an
-        # auto-loaded copy of the plugin must stay idle.
+        # Headless workers start the server from session_worker.py, and GUI -S
+        # fallback starts from __main__; any auto-loaded older plugin stays idle.
         env.pop("IDA_BRIDGE_AUTOSTART", None)
-        env["IDA_BRIDGE_PLUGIN_PATH"] = str(plugin_source())
+        if mode != "gui":
+            env["IDA_BRIDGE_PLUGIN_PATH"] = str(plugin_source())
     if mode == "idalib":
         env = _idalib_env(install, env)
     if mode == "idat":
@@ -504,7 +543,7 @@ def open_session(binary_path: str, mode: str = "prefer_headless", auto_wait_anal
     port = choose_free_port()
     nonce = secrets.token_hex(16)
     command, notes = _build_command(chosen, binary, port, install, components)
-    env = _child_env(chosen, port, idle, install, nonce)
+    env = _child_env(chosen, port, idle, install, nonce, script_plugin=(notes.get("plugin") == "script"))
     log_path, log_handle = _open_private_log(port)
     launched_at = time.time()
     try:
@@ -550,6 +589,24 @@ def open_session(binary_path: str, mode: str = "prefer_headless", auto_wait_anal
             if auto_wait_analysis:
                 waited = client.get("/api/wait-analysis")
                 result["analysis"] = "complete" if not waited.get("error") else waited.get("error")
+                if chosen == "gui" and not waited.get("error"):
+                    # IDA GUI runs a secondary post-open signature/rename pass on the UI
+                    # event loop shortly after init(); wait briefly until analysis_done is
+                    # True and the IDB cache generation stops advancing.
+                    settle_deadline = time.monotonic() + 5.0
+                    prev_gen = None
+                    while time.monotonic() < settle_deadline:
+                        cache_state = client.get("/api/cache")
+                        cur_gen = cache_state.get("generation") if isinstance(cache_state, dict) else None
+                        if cur_gen is None:
+                            break
+                        cur_info = client.info()
+                        done_now = cur_info.get("analysis_done", True) if isinstance(cur_info, dict) else True
+                        if done_now and prev_gen is not None and cur_gen == prev_gen:
+                            break
+                        prev_gen = cur_gen if done_now else None
+                        time.sleep(0.25)
+                        client.get("/api/wait-analysis")
             info = client.info()
             if not info.get("error"):
                 keys = ("filename", "processor", "bitness", "func_count", "idb_path", "hexrays_available",
@@ -563,9 +620,35 @@ def open_session(binary_path: str, mode: str = "prefer_headless", auto_wait_anal
 
 def _terminate_pid(pid: int) -> None:
     try:
-        os.kill(int(pid), signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
+        target = int(pid)
+    except (TypeError, ValueError):
+        return
+    if target <= 0 or target == os.getpid():
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(  # nosec B603 - fixed argument list
+                ["taskkill", "/T", "/F", "/PID", str(target)],
+                capture_output=True, timeout=10, stdin=subprocess.DEVNULL, creationflags=_no_window_flags(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            try:
+                os.kill(target, signal.SIGTERM)
+            except OSError:
+                pass
+    else:
+        try:
+            os.kill(target, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and BridgeClient._is_pid_alive(target):
+        time.sleep(0.05)
+    if os.name != "nt" and BridgeClient._is_pid_alive(target):
+        try:
+            os.kill(target, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except OSError:
+            pass
 
 
 def close_session(target: Any, save: bool = True, timeout: Optional[float] = None,
