@@ -1012,7 +1012,7 @@ def test_new_routes_are_registered(plugin):
         assert routed(plugin.GET_ROUTES, path), path
     for path in ("/api/patch-asm", "/api/batch-query", "/api/cache/clear", "/api/session/close"):
         assert routed(plugin.POST_ROUTES, path), path
-    assert plugin.BRIDGE_VERSION == "7.0.0"
+    assert plugin.BRIDGE_VERSION == "7.1.0"
 
 
 def test_managed_session_environment_parsing(monkeypatch, tmp_path):

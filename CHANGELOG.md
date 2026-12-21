@@ -1,5 +1,47 @@
 # Changelog
 
+## 7.1.0 (2026-12-22)
+
+Context-efficiency release for MCP clients. All 138 MCP tools, 2 resources, 150
+REST endpoints and security defaults remain intact.
+
+### Hybrid MCP exposure profiles (`full` / `static` / `compact`) & toolsets
+- Added `--mode {full,static,compact}` (`IDA_BRIDGE_MCP_MODE`), `--no-debug`,
+  and `--toolsets` (`IDA_BRIDGE_MCP_TOOLSETS`) to `mcp_server.py` (`ph4ntom-mcp`):
+  - **`full` (bare process default)**: exposes all `138` annotated tools directly
+    (`103.5 KB` wire / `55.9 KB` schema), preserving 100% compatibility with
+    catalog indexers (Glama), `verify_mcp.py`, `check_package.py`, and MCP hosts
+    with built-in client-side tool search.
+  - **`compact` (`mcp-config` default)**: attaches FastMCP's
+    `BM25SearchTransform` with `16` pinned high-frequency tools
+    (`list_ida_instances`, `select_ida_instance`, `open_headless_session`,
+    `get_binary_info`, `batch_query`, `list_functions`, `list_strings`,
+    `get_xrefs_to`, `decompile`, `get_disassembly`, `rename_function`,
+    `comment_function`, `batch_mutations`, `get_struct`, `create_struct`,
+    `patch_asm`) plus `search_tools` and `call_tool` (`18` visible tools total),
+    shrinking upfront `tools/list` from `103.5 KB` (~`25.8k` wire tokens) to
+    `16.5 KB` (`10.2 KB` / ~`2.5k` prompt schema tokens — >82% reduction) while
+    keeping all 138 tools discoverable and callable on demand.
+  - **`static` (`--no-debug`)**: hides the `43` live-debugger tools (`95` tools,
+    `67.5 KB` wire / `35.0 KB` schema) via FastMCP `Visibility` transforms.
+  - **`--toolsets`**: filters by named domain (`sessions`, `navigation`, `code`,
+    `decompiler`, `types`, `curation`, `debugger`, `static`, `all`) and composes
+    with `compact` mode so disabled toolsets are excluded from both
+    `search_tools` and `call_tool`.
+- Updated `core/mcp_config.py` and `ph4ntom-ida mcp-config`:
+  - Added `--mode {compact,static,full}` (defaulting to **`compact`** for IDE
+    configs) and `--toolsets`.
+  - Added `cline` client support alongside `claude`, `cursor`, `windsurf`,
+    `codex`, and `antigravity`.
+
+### Compact UTF-8 JSON tool responses
+- Replaced `json.dumps(..., indent=2)` across MCP tool and resource responses
+  with compact UTF-8 serialization (`separators=(",", ":")`,
+  `ensure_ascii=False`), saving ~30–40% response tokens (and up to 3× on
+  Cyrillic/UTF-8 identifiers and comments). Set `IDA_BRIDGE_PRETTY_JSON=1` or
+  pass `--pretty-json` for formatted debug output. Local file exports on disk
+  remain pretty-printed.
+
 ## 7.0.0 (2026-11-28)
 
 Major release. All 131 v6.4 MCP tools, REST routes and security defaults are

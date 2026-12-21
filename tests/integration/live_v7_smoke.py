@@ -34,7 +34,7 @@ def run_rest(port):
     client = headless._client_for(port, timeout=120)
     with client:
         ping = client.ping()
-        check("ping_version_and_managed", ping.get("version") == "7.0.0" and ping.get("managed_session") is True, ping)
+        check("ping_version_and_managed", ping.get("version") == "7.1.0" and ping.get("managed_session") is True, ping)
         first = client.get("/api/functions-page", limit=5)
         second = client.get("/api/functions-page", limit=5)
         check("functions_page_cached_second_call", first.get("cached") is False and second.get("cached") is True)

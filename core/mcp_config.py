@@ -18,19 +18,53 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-CLIENTS = ("claude", "cursor", "windsurf", "codex", "antigravity")
+CLIENTS = ("claude", "cursor", "windsurf", "cline", "codex", "antigravity")
+MCP_MODES = ("compact", "static", "full")
+DEFAULT_MCP_MODE = "compact"
+VALID_TOOLSETS = ("all", "static", "sessions", "navigation", "code", "decompiler", "types", "curation", "debugger")
 DEFAULT_SERVER_NAME = "ida-bridge"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
-def server_entry(python: Optional[str] = None, project_root: Optional[Path] = None) -> Dict[str, Any]:
+def normalize_toolsets(toolsets: Optional[str]) -> Optional[str]:
+    """Validate and normalize a comma-separated toolset specification."""
+    if toolsets is None:
+        return None
+    if not isinstance(toolsets, str):
+        raise ValueError("toolsets must be a comma-separated string")
+    raw = toolsets.strip()
+    if not raw:
+        return None
+    chosen = []
+    for part in raw.split(","):
+        item = part.strip().lower()
+        if not item:
+            continue
+        if item not in VALID_TOOLSETS:
+            raise ValueError(f"Unknown toolset '{item}'. Choose from: {', '.join(VALID_TOOLSETS)}")
+        if item not in chosen:
+            chosen.append(item)
+    return ",".join(chosen) if chosen else None
+
+
+def server_entry(
+    python: Optional[str] = None,
+    project_root: Optional[Path] = None,
+    mode: str = DEFAULT_MCP_MODE,
+    toolsets: Optional[str] = None,
+) -> Dict[str, Any]:
     """Command/args that start this checkout's MCP server with an absolute interpreter path."""
+    if mode not in MCP_MODES:
+        raise ValueError(f"Invalid MCP mode '{mode}'. Choose one of: {', '.join(MCP_MODES)}")
+    norm_toolsets = normalize_toolsets(toolsets)
     interpreter = str(Path(python or sys.executable).resolve())
     root = project_root or Path(__file__).resolve().parents[1]
     script = root / "mcp_server.py"
-    if script.is_file():
-        return {"command": interpreter.replace("\\", "/"), "args": [str(script.resolve()).replace("\\", "/")]}
-    return {"command": interpreter.replace("\\", "/"), "args": ["-m", "mcp_server"]}
+    args = [str(script.resolve()).replace("\\", "/")] if script.is_file() else ["-m", "mcp_server"]
+    args.extend(["--mode", mode])
+    if norm_toolsets:
+        args.extend(["--toolsets", norm_toolsets])
+    return {"command": interpreter.replace("\\", "/"), "args": args}
 
 
 def default_config_path(client: str) -> Path:
@@ -42,6 +76,14 @@ def default_config_path(client: str) -> Path:
         if sys.platform == "darwin":
             return home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
         return home / ".config" / "Claude" / "claude_desktop_config.json"
+    if client == "cline":
+        rel = Path("Code") / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json"
+        if sys.platform == "win32":
+            appdata = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+            return appdata / rel
+        if sys.platform == "darwin":
+            return home / "Library" / "Application Support" / rel
+        return home / ".config" / rel
     if client == "cursor":
         return home / ".cursor" / "mcp.json"
     if client == "windsurf":
@@ -227,11 +269,21 @@ def _parse_toml(text: str, path: Path, *, input_stage: bool = True) -> Dict[str,
         raise ValueError(f"Merged TOML configuration for {path} conflicted with existing structure ({exc})") from exc
 
 
-def configure(client: str, install: bool = False, config_path: Optional[str] = None,
-              name: str = DEFAULT_SERVER_NAME, python: Optional[str] = None) -> Dict[str, Any]:
+def configure(
+    client: str,
+    install: bool = False,
+    config_path: Optional[str] = None,
+    name: str = DEFAULT_SERVER_NAME,
+    python: Optional[str] = None,
+    mode: str = DEFAULT_MCP_MODE,
+    toolsets: Optional[str] = None,
+) -> Dict[str, Any]:
     """Render (default) or install (`install=True`) the MCP entry for `client`."""
     if client not in CLIENTS:
         raise ValueError(f"Unknown client '{client}'. Choose one of: {', '.join(CLIENTS)}")
+    if mode not in MCP_MODES:
+        raise ValueError(f"Invalid MCP mode '{mode}'. Choose one of: {', '.join(MCP_MODES)}")
+    norm_toolsets = normalize_toolsets(toolsets)
     if not _NAME_RE.match(name or ""):
         raise ValueError("Server name must match [A-Za-z0-9_-]{1,64}")
     from core.secure_fs import validate_user_file_path
@@ -240,9 +292,19 @@ def configure(client: str, install: bool = False, config_path: Optional[str] = N
         path = validate_user_file_path(config_path)
     else:
         path = validate_user_file_path(str(default_config_path(client)))
-    entry = server_entry(python)
-    result: Dict[str, Any] = {"success": True, "client": client, "config_path": str(path), "server_name": name,
-                              "entry": entry, "snippet": render_snippet(client, name, entry), "installed": False}
+    entry = server_entry(python, mode=mode, toolsets=norm_toolsets)
+    result: Dict[str, Any] = {
+        "success": True,
+        "client": client,
+        "mode": mode,
+        "config_path": str(path),
+        "server_name": name,
+        "entry": entry,
+        "snippet": render_snippet(client, name, entry),
+        "installed": False,
+    }
+    if norm_toolsets:
+        result["toolsets"] = norm_toolsets
     if not install:
         result["hint"] = "Re-run with --install to merge this entry into the config file (a backup is created)."
         return result

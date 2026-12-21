@@ -54,7 +54,7 @@ except ImportError:
 
 HOST = "127.0.0.1"
 PORT = 13370
-BRIDGE_VERSION = "7.0.0"
+BRIDGE_VERSION = "7.1.0"
 try:
     IDA_VERSION = ida_kernwin.get_kernel_version() if hasattr(ida_kernwin, 'get_kernel_version') else "unknown"
 except Exception:

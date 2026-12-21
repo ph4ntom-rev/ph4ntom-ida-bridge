@@ -26,7 +26,7 @@ async def verify(args):
         assert len(await client.list_resources()) == 2
         passed('installed stdio MCP registers 138 annotated tools and 2 resources')
         ping = await call('ping')
-        assert ping['version'] == '7.0.0' and ping['auth_enabled'] and not ping['dynamic_exec_enabled']
+        assert ping['version'] == '7.1.0' and ping['auth_enabled'] and not ping['dynamic_exec_enabled']
         report['bridge'] = ping
         passed('authenticated MCP discovery reaches expected installed plugin version')
         info = await call('get_binary_info')
