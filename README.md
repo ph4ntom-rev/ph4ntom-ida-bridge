@@ -8,7 +8,7 @@
 [![MCP Compatible](https://img.shields.io/badge/MCP-138_Tools_|_2_Resources-00c853?style=flat-square&logo=anthropic&logoColor=white)](#%EF%B8%8F-mcp-tools-reference-138-tools--2-resources)
 [![Glama Rating](https://glama.ai/mcp/servers/ph4ntom-rev/ph4ntom-ida-bridge/badges/score.svg)](https://glama.ai/mcp/servers/ph4ntom-rev/ph4ntom-ida-bridge)
 [![REST API](https://img.shields.io/badge/REST_API-150_Endpoints-orange?style=flat-square)](#-components)
-[![Release](https://img.shields.io/badge/release-v7.0.0-blue?style=flat-square)](https://github.com/ph4ntom-rev/ph4ntom-ida-bridge/releases)
+[![Release](https://img.shields.io/badge/release-v7.1.0-blue?style=flat-square)](https://github.com/ph4ntom-rev/ph4ntom-ida-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
 [![Security Hardened](https://img.shields.io/badge/security-localhost_only_|_token_auth-red?style=flat-square)](#-security-model)
 
@@ -55,6 +55,19 @@
 
 **ph4ntom IDA Bridge** is a localhost-only control layer for **IDA Pro 9.x (including 9.5)**. It combines a self-contained IDA plugin, a JSON REST API, a Python client, a CLI (`ph4ntom-ida`), **138 annotated MCP tools** (`ph4ntom-mcp`), a headless session supervisor, and optional standalone AI backends.
 
+### What's new in 7.1.0 — Context-Efficient MCP Profiles
+
+Sending all 138 MCP tool schemas upfront consumes **`103.5 KB` (~`25.8k` MCP wire tokens / ~`14.0k` prompt schema tokens)** on every turn in IDE clients without native tool deferral. **v7.1.0** introduces a hybrid default architecture, BM25 progressive tool discovery, domain toolsets, and compact UTF-8 JSON responses:
+
+| Profile (`--mode` / `IDA_BRIDGE_MCP_MODE`) | Visible `tools/list` | Measured Schema Payload | Default Where |
+|:---|:---|:---|:---|
+| **`compact`** | `18` tools (`16` pinned core tools + `search_tools` & `call_tool` via FastMCP `BM25SearchTransform`) | **`16.5 KB` wire / `10.2 KB` schema (~`2.5k`–`4.1k` tokens, >82% reduction)** | **`ph4ntom-ida mcp-config`** (`claude`, `cursor`, `windsurf`, `cline`, `codex`, `antigravity`) |
+| **`static`** (`--no-debug`) | `95` tools (full static analysis, `ctree`, `microcode`, types, patching — excludes `43` `dbg_*` tools) | `67.5 KB` wire / `35.0 KB` schema (~`8.8k`–`16.9k` tokens) | Optional profile when live debugging is not needed |
+| **`full`** | All `138` tools directly | `103.5 KB` wire / `55.9 KB` schema (~`14.0k`–`25.8k` tokens) | **Bare `mcp_server.py` / `ph4ntom-mcp`** (Glama/catalog indexers, `verify_mcp.py`, `check_package.py`, hosts with native `ToolSearch`) |
+
+- **Compact UTF-8 responses**: MCP tools and resources now serialize with `separators=(",", ":")` and `ensure_ascii=False` (~30–40% smaller responses, up to 3× smaller on non-ASCII/UTF-8 strings and comments; set `IDA_BRIDGE_PRETTY_JSON=1` or `--pretty-json` for human debugging).
+- **Composable `--toolsets`**: Filter by domain (`sessions`, `navigation`, `code`, `decompiler`, `types`, `curation`, `debugger`, `static`, `all`), e.g. `ph4ntom-mcp --mode compact --toolsets static`.
+
 ### What's new in 7.0.0
 
 | Area | Change |
@@ -66,7 +79,7 @@
 | **Batch-first reads** | `batch_query` runs up to 64 `decompile` / `get_disassembly` / xref / caller / CFG / context reads in one round trip with a hard response-size budget. |
 | **Exact arithmetic** | `int_convert` returns hex, unsigned, signed 8–64, LE/BE bytes, ASCII, binary and float32/float64 views locally — no IDA call. |
 | **Scan cache** | `list_functions` / `list_strings` reuse in-memory snapshots that are invalidated by every bridge write, IDB hooks (renames, function/segment changes, patches) and string-list refreshes. |
-| **1-click MCP setup** | `ph4ntom-ida mcp-config --client claude\|cursor\|windsurf\|codex\|antigravity [--install]` merges the server entry without touching neighbouring servers. |
+| **1-click MCP setup** | `ph4ntom-ida mcp-config --client claude\|cursor\|windsurf\|cline\|codex\|antigravity [--mode compact\|static\|full] [--install]` merges the server entry without touching neighbouring servers. |
 
 All 131 v6.4 tools and every v6.4 security default are unchanged.
 
@@ -89,10 +102,12 @@ python cli.py install-plugin --user --force
 
 ### 3. Register the MCP server with your client
 ```bash
-python cli.py mcp-config --client claude            # print the entry and target path
-python cli.py mcp-config --client claude --install  # merge it (backup created, other servers kept)
+python cli.py mcp-config --client claude                       # print entry (defaults to --mode compact)
+python cli.py mcp-config --client claude --install             # merge it (backup created, other servers kept)
+python cli.py mcp-config --client cursor --mode static --install
+python cli.py mcp-config --client claude --mode full --install # expose all 138 tools upfront
 ```
-Supported clients: `claude` (Claude Desktop), `cursor`, `windsurf`, `codex` (`~/.codex/config.toml`), `antigravity` (`~/.gemini/config/mcp_config.json`). Use `--config PATH` for project-level files. Tokens are never written into client configs; the MCP server reads them from the owner-only token file.
+Supported clients: `claude` (Claude Desktop), `cursor`, `windsurf`, `cline`, `codex` (`~/.codex/config.toml`), `antigravity` (`~/.gemini/config/mcp_config.json`). Use `--mode compact|static|full` (default: `compact`), `--toolsets ...`, and `--config PATH` for project-level files. Tokens are never written into client configs; the MCP server reads them from the owner-only token file.
 
 ### 4. Analyze
 - **GUI:** start IDA, press `Ctrl+Shift+A`, then ask your assistant to work on the open database.
@@ -112,7 +127,7 @@ python cli.py headless-close target.exe --no-save   # close by port, PID or file
 
 Feature comparison against the two most common IDA MCP servers, based on their public READMEs as of November 2026. "Not documented" means we could not find the capability in the project's documentation; it does not prove absence.
 
-| Capability | **ph4ntom IDA Bridge 7.0** | [mrexodia/ida-pro-mcp](https://github.com/mrexodia/ida-pro-mcp) | [HexRaysSA/ida-mcp](https://github.com/HexRaysSA/ida-mcp) |
+| Capability | **ph4ntom IDA Bridge 7.1** | [mrexodia/ida-pro-mcp](https://github.com/mrexodia/ida-pro-mcp) | [HexRaysSA/ida-mcp](https://github.com/HexRaysSA/ida-mcp) |
 |:---|:---|:---|:---|
 | Transport | MCP + REST (150 endpoints) + CLI + Python SDK | MCP | MCP |
 | Live GUI session | Yes | Yes | Yes |
@@ -128,7 +143,7 @@ Feature comparison against the two most common IDA MCP servers, based on their p
 | Live debugger | 40+ tools: watchpoints, conditional BPs, tracing, Appcall, evidence capture | Debugger tools behind an opt-in flag | Not documented |
 | Script execution | Off by default (`IDA_BRIDGE_ALLOW_EXEC=1`) | Opt-in | `run_script` |
 | Auth on the local socket | 256-bit bearer token, constant-time compare, owner-only DACL token files, Host/Origin checks | Not documented | Not documented |
-| Client setup helper | `mcp-config` for 5 clients with merge + backup | `--install` for several clients | Documented manual setup |
+| Client setup helper | `mcp-config` for 6 clients (`compact`/`static`/`full` profiles) with merge + backup | `--install` for several clients | Documented manual setup |
 
 ---
 

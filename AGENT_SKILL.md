@@ -48,6 +48,8 @@ python cli.py api GET /api/search-insn --param "pattern=xor *, *; ret"
 python cli.py api GET /api/struct-field-xrefs --param struct=Config --param field=flags
 python cli.py api POST /api/patch-asm --body "{\"ea\":\"0x140001480\",\"assembly\":\"nop\",\"dry_run\":true}"
 python cli.py int-convert 0xfffffffe "de ad be ef"
+python cli.py mcp-config --client cursor --install     # defaults to --mode compact (~2.5k schema tokens)
+python cli.py mcp-config --client claude --mode full --install
 ```
 
 Dynamic execution, when explicitly enabled:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ph4ntom-ida-bridge"
-version = "7.0.0"
+version = "7.1.0"
 description = "Local REST, CLI, MCP, headless and agent bridge for IDA Pro 9.5+"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mcp = ["fastmcp>=3,<5"]
+mcp = ["fastmcp>=3.1,<5"]
 agents = [
   "anthropic>=0.40",
   "google-genai>=1",

@@ -8,23 +8,218 @@ Uses the shared BridgeClient for thread-safety, connection pooling,
 bearer token authentication, and robust exponential backoff.
 """
 
+import argparse
 import json
+import os
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.transforms import Visibility
+from fastmcp.server.transforms.search import BM25SearchTransform, serialize_tools_for_output_json
+from mcp.types import ToolAnnotations
 from core import headless as _headless
 from core.client import BridgeClient
 from core.int_convert import convert_values
 from core.secure_fs import validate_user_file_path
 
-__version__ = "7.0.0"
+__version__ = "7.1.0"
+MCP_MODES: Tuple[str, ...] = ("full", "static", "compact")
+
+COMPACT_ALWAYS_VISIBLE: Tuple[str, ...] = (
+    "list_ida_instances",
+    "select_ida_instance",
+    "open_headless_session",
+    "get_binary_info",
+    "batch_query",
+    "list_functions",
+    "list_strings",
+    "get_xrefs_to",
+    "decompile",
+    "get_disassembly",
+    "rename_function",
+    "comment_function",
+    "batch_mutations",
+    "get_struct",
+    "create_struct",
+    "patch_asm",
+)
+
+TOOLSETS: Dict[str, Tuple[str, ...]] = {
+    "sessions": (
+        "ping",
+        "get_binary_info",
+        "list_ida_instances",
+        "select_ida_instance",
+        "open_headless_session",
+        "close_headless_session",
+        "save_database",
+    ),
+    "navigation": (
+        "list_functions",
+        "search_function",
+        "list_function_gaps",
+        "get_function_details",
+        "get_basic_blocks",
+        "get_callers",
+        "get_callees",
+        "get_call_graph",
+        "get_xrefs_to",
+        "get_xrefs_from",
+        "get_strings_used",
+        "list_strings",
+        "list_names",
+        "get_global_vars",
+        "list_imports",
+        "list_exports",
+        "list_segments",
+        "list_bookmarks",
+        "add_bookmark",
+        "delete_bookmark",
+        "get_cursor",
+        "get_selection",
+        "navigate_to",
+        "wait_for_analysis",
+        "analyze_function_context",
+    ),
+    "code": (
+        "get_disassembly",
+        "get_disasm_range",
+        "get_instruction",
+        "get_switch_info",
+        "read_bytes",
+        "search_bytes",
+        "search_text",
+        "search_instructions",
+        "make_function",
+        "delete_function",
+        "make_code",
+        "make_data",
+        "undefine",
+        "reanalyze",
+        "int_convert",
+        "batch_query",
+    ),
+    "decompiler": (
+        "decompile",
+        "decompile_batch",
+        "get_ctree",
+        "get_microcode",
+        "get_local_variables",
+        "get_stack_vars",
+        "list_classes",
+        "get_class",
+        "get_decompiler_timeout",
+        "set_decompiler_timeout",
+    ),
+    "types": (
+        "list_structs",
+        "get_struct",
+        "create_struct",
+        "add_struct_member",
+        "delete_struct",
+        "apply_struct",
+        "get_struct_field_xrefs",
+        "read_vtable",
+        "create_vtable_struct",
+        "list_enums",
+        "get_enum",
+        "create_enum",
+        "add_enum_member",
+        "delete_enum",
+        "list_types",
+        "get_type",
+        "create_type",
+        "delete_type",
+        "list_type_libraries",
+        "load_type_library",
+    ),
+    "curation": (
+        "rename_function",
+        "set_name",
+        "comment_function",
+        "set_inline_comment",
+        "rename_variable",
+        "set_variable_type",
+        "set_function_type",
+        "patch_bytes",
+        "patch_asm",
+        "list_patches",
+        "batch_mutations",
+        "create_segment",
+        "delete_segment",
+        "set_segment_attrs",
+        "undo",
+        "redo",
+        "execute_idapython",
+    ),
+    "debugger": (
+        "dbg_get_status",
+        "dbg_load_debugger",
+        "dbg_start",
+        "dbg_exit",
+        "dbg_list_processes",
+        "dbg_attach",
+        "dbg_detach",
+        "dbg_pause",
+        "dbg_set_breakpoint",
+        "dbg_set_watchpoint",
+        "dbg_list_breakpoints",
+        "dbg_delete_breakpoint",
+        "dbg_toggle_breakpoint",
+        "dbg_update_breakpoint",
+        "dbg_export_breakpoints",
+        "dbg_import_breakpoints",
+        "capture_evidence",
+        "dbg_continue",
+        "dbg_step_into",
+        "dbg_step_over",
+        "dbg_step_out",
+        "dbg_run_to",
+        "dbg_wait_event",
+        "dbg_get_registers",
+        "dbg_set_register",
+        "dbg_read_memory",
+        "dbg_write_memory",
+        "dbg_get_memory_map",
+        "dbg_refresh_memory",
+        "dbg_search_memory",
+        "dbg_list_modules",
+        "dbg_list_threads",
+        "dbg_thread_action",
+        "dbg_get_stack",
+        "dbg_configure_trace",
+        "dbg_get_trace",
+        "dbg_clear_trace",
+        "dbg_list_exceptions",
+        "dbg_configure_exception",
+        "dbg_get_events",
+        "dbg_clear_events",
+        "dbg_send_command",
+        "dbg_appcall",
+    ),
+}
+
 client = BridgeClient()
+_REGISTERED_TOOLS: List[Tuple[Callable[..., Any], Dict[str, Any]]] = []
+
+
+def _pretty_json_enabled() -> bool:
+    return os.environ.get("IDA_BRIDGE_PRETTY_JSON", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _dumps(data: Any) -> str:
+    """Compact UTF-8 JSON serializer (indent=2 only when IDA_BRIDGE_PRETTY_JSON=1)."""
+    if _pretty_json_enabled():
+        return json.dumps(data, indent=2, ensure_ascii=False)
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
 
 def _get(path: str, **params) -> dict:
     """GET request via BridgeClient."""
     return _checked(client.call_api("GET", path, params))
+
 
 def _post(path: str, data: Optional[dict] = None, timeout: Optional[float] = None) -> dict:
     """POST request via BridgeClient."""
@@ -35,7 +230,7 @@ def _post(path: str, data: Optional[dict] = None, timeout: Optional[float] = Non
 
 def _checked(result: dict) -> dict:
     if result.get('error') or (result.get('success') is False and not result.get('timed_out')):
-        raise ToolError(json.dumps(result, ensure_ascii=False))
+        raise ToolError(_dumps(result))
     return result
 
 
@@ -46,35 +241,69 @@ def _safe_client_file_path(raw: str) -> Path:
 def _component(value: object) -> str:
     return client.path_component(value)
 
-# ─── MCP Server ──────────────────────────────────────────────────────────────
 
-mcp = FastMCP("ph4ntom IDA Bridge", version=__version__)
+def _register_tool(*, annotations: Dict[str, Any]):
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        _REGISTERED_TOOLS.append((fn, dict(annotations)))
+        return fn
+    return decorator
+
+
+class _AnnotatedBM25SearchTransform(BM25SearchTransform):
+    """BM25 tool-discovery transform with compact JSON output and strict MCP tool annotations."""
+
+    def __init__(self, *, max_results: int = 8, always_visible: Optional[List[str]] = None) -> None:
+        super().__init__(
+            max_results=max_results,
+            always_visible=always_visible,
+            search_result_serializer=lambda tools: _dumps(serialize_tools_for_output_json(tools)),
+        )
+
+    def _make_search_tool(self):
+        tool = super()._make_search_tool()
+        tool.annotations = ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+        return tool
+
+    def _make_call_tool(self):
+        tool = super()._make_call_tool()
+        tool.annotations = ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=False,
+        )
+        return tool
+
 
 # ─── Resources ───────────────────────────────────────────────────────────────
 
-@mcp.resource("ida://info")
 def binary_info() -> str:
     """Current binary metadata: filename, architecture, bitness, entry point."""
-    return json.dumps(_get("/api/info"), indent=2)
+    return _dumps(_get("/api/info"))
 
-@mcp.resource("ida://schema")
+
 def api_schema() -> str:
     """Full API schema with all available endpoints and their parameters."""
-    return json.dumps(_get("/api/schema"), indent=2)
+    return _dumps(_get("/api/schema"))
 
 # ─── Core Analysis Tools ─────────────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def ping() -> str:
     """Check if IDA Bridge is running and get version info."""
-    return json.dumps(_get("/api/ping"))
+    return _dumps(_get("/api/ping"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_binary_info() -> str:
     """Get binary metadata: filename, processor, bitness, entry point, address range, hex-rays availability."""
-    return json.dumps(_get("/api/info"), indent=2)
+    return _dumps(_get("/api/info"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_functions(
     offset: int = 0,
     limit: int = 200,
@@ -98,18 +327,18 @@ def list_functions(
         params["start"] = start_ea
     if end_ea:
         params["end"] = end_ea
-    return json.dumps(_get("/api/functions-page", **params), indent=2)
+    return _dumps(_get("/api/functions-page", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def decompile(ea: str) -> str:
     """Decompile function at address to C pseudocode. Returns pseudocode + local variables.
     
     Args:
         ea: Function address as hex string ('0x140001000') or 'module.dll+0xC3EA7'
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/pseudocode"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/pseudocode"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def decompile_batch(addresses_json: str = "", output_path: str = "", format: str = "json", eas: str = "") -> str:
     """Batch decompile multiple functions and optionally save results locally to disk (.json or .c).
     
@@ -144,9 +373,9 @@ def decompile_batch(addresses_json: str = "", output_path: str = "", format: str
         else:
             out_file.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
         res["saved_to"] = str(out_file)
-    return json.dumps(res, indent=2)
+    return _dumps(res)
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_disassembly(ea: str, end_ea: Optional[str] = None, count: Optional[int] = None) -> str:
     """Get assembly listing for a function or address range.
     
@@ -160,9 +389,9 @@ def get_disassembly(ea: str, end_ea: Optional[str] = None, count: Optional[int] 
         params["end"] = end_ea
     if count is not None:
         params["count"] = count
-    return json.dumps(_get(f"/api/function/{_component(ea)}/disasm", **params), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/disasm", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_disasm_range(start_ea: str, end_ea: Optional[str] = None, count: int = 100) -> str:
     """Disassemble an arbitrary address range without requiring the address to belong to a function.
     
@@ -174,9 +403,9 @@ def get_disasm_range(start_ea: str, end_ea: Optional[str] = None, count: int = 1
     params = {"start": start_ea, "count": count}
     if end_ea is not None:
         params["end"] = end_ea
-    return json.dumps(_get("/api/disasm-range", **params), indent=2)
+    return _dumps(_get("/api/disasm-range", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_ctree(ea: str) -> str:
     """Get Hex-Rays AST (ctree) as JSON for pattern matching and deep analysis. 
     Each node has kind(insn/expr), op, ea, dtype. Expressions include values, strings, objects, variables, call targets.
@@ -184,9 +413,9 @@ def get_ctree(ea: str) -> str:
     Args:
         ea: Function address as hex string
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/ctree"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/ctree"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_microcode(ea: str, maturity: int = 7) -> str:
     """Get microcode IR listing. Maturity levels: 0=PREOPT (raw), 7=LVARS (fully optimized).
     Lower maturity is useful for deobfuscation analysis.
@@ -195,29 +424,29 @@ def get_microcode(ea: str, maturity: int = 7) -> str:
         ea: Function address as hex string
         maturity: Optimization level 0-7 (default 7)
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/microcode", maturity=maturity), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/microcode", maturity=maturity))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_local_variables(ea: str) -> str:
     """Get full local variable map with types, register/stack info for a function.
     
     Args:
         ea: Function address as hex string
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/lvar-map"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/lvar-map"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_function_details(ea: str) -> str:
     """Get detailed function info: prototype, flags, frame size, comments.
     
     Args:
         ea: Function address as hex string
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/details"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/details"))
 
 # ─── Cross-References & Navigation ──────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_xrefs_to(
     ea: str,
     exact: bool = False,
@@ -247,9 +476,9 @@ def get_xrefs_to(
         params["end"] = end_ea
     if xref_type:
         params["type"] = xref_type
-    return json.dumps(_get(f"/api/function/{_component(ea)}/xrefs-to", **params), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/xrefs-to", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_xrefs_from(
     ea: str,
     filter: Optional[str] = None,
@@ -275,27 +504,27 @@ def get_xrefs_from(
         params["end"] = end_ea
     if xref_type:
         params["type"] = xref_type
-    return json.dumps(_get(f"/api/function/{_component(ea)}/xrefs-from", **params), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/xrefs-from", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_callers(ea: str) -> str:
     """Get functions that call this function (caller graph).
     
     Args:
         ea: Function address as hex string
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/callers"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/callers"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_callees(ea: str) -> str:
     """Get functions called by this function (callee graph).
     
     Args:
         ea: Function address as hex string
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/callees"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/callees"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_call_graph(ea: str, depth: int = 3) -> str:
     """Get recursive call graph tree starting from function.
     
@@ -303,38 +532,38 @@ def get_call_graph(ea: str, depth: int = 3) -> str:
         ea: Root function address
         depth: Recursion depth (default 3)
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/call-graph", depth=depth), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/call-graph", depth=depth))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_basic_blocks(ea: str) -> str:
     """Get control flow graph (basic blocks with successors/predecessors).
     
     Args:
         ea: Function address as hex string
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/basic-blocks"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/basic-blocks"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_strings_used(ea: str) -> str:
     """Get string constants referenced by a function (excludes machine code instructions).
     
     Args:
         ea: Function address as hex string or 'module.dll+0xRVA'
     """
-    return json.dumps(_get(f"/api/function/{_component(ea)}/strings-used"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/strings-used"))
 
 # ─── Search Tools ────────────────────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def search_function(name: str) -> str:
     """Find functions by name (partial match).
     
     Args:
         name: Search query (partial function name)
     """
-    return json.dumps(_get(f"/api/search-func/{_component(name)}"), indent=2)
+    return _dumps(_get(f"/api/search-func/{_component(name)}"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def search_bytes(pattern: str) -> str:
     """Search for byte pattern in binary. Use ?? for wildcards.
     Example: 'E8 ?? ?? ?? ?? 48 8B'
@@ -342,18 +571,18 @@ def search_bytes(pattern: str) -> str:
     Args:
         pattern: Hex byte pattern with optional ?? wildcards
     """
-    return json.dumps(_get(f"/api/search-bytes/{_component(pattern)}"), indent=2)
+    return _dumps(_get(f"/api/search-bytes/{_component(pattern)}"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def search_text(text: str) -> str:
     """Search for text in disassembly listings.
     
     Args:
         text: Text to search for
     """
-    return json.dumps(_get(f"/api/search-text/{_component(text)}"), indent=2)
+    return _dumps(_get(f"/api/search-text/{_component(text)}"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_strings(
     filter: Optional[str] = None,
     offset: int = 0,
@@ -377,9 +606,9 @@ def list_strings(
         params["start"] = start_ea
     if end_ea:
         params["end"] = end_ea
-    return json.dumps(_get("/api/strings", **params), indent=2)
+    return _dumps(_get("/api/strings", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_names(
     filter: Optional[str] = None,
     offset: int = 0,
@@ -403,26 +632,26 @@ def list_names(
         params["start"] = start_ea
     if end_ea:
         params["end"] = end_ea
-    return json.dumps(_get("/api/names", **params), indent=2)
+    return _dumps(_get("/api/names", **params))
 
 # ─── Binary Structure ────────────────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_imports() -> str:
     """List imported functions grouped by module (DLL/library)."""
-    return json.dumps(_get("/api/imports"), indent=2)
+    return _dumps(_get("/api/imports"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_exports() -> str:
     """List exported functions with addresses."""
-    return json.dumps(_get("/api/exports"), indent=2)
+    return _dumps(_get("/api/exports"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_segments() -> str:
     """List memory segments with permissions (read/write/execute)."""
-    return json.dumps(_get("/api/segments"), indent=2)
+    return _dumps(_get("/api/segments"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def read_bytes(ea: str, size: int) -> str:
     """Read raw bytes from binary at specified address.
     
@@ -430,9 +659,9 @@ def read_bytes(ea: str, size: int) -> str:
         ea: Start address as hex string or 'module.dll+0xRVA'
         size: Number of bytes to read
     """
-    return json.dumps(_get(f"/api/bytes/{_component(ea)}/{size}"), indent=2)
+    return _dumps(_get(f"/api/bytes/{_component(ea)}/{size}"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def read_vtable(ea: str, max_entries: int = 64) -> str:
     """Read virtual function table entries at address with offsets, demangled names, and prototypes.
     
@@ -440,9 +669,9 @@ def read_vtable(ea: str, max_entries: int = 64) -> str:
         ea: Vtable start address (hex or 'module.dll+0xRVA')
         max_entries: Max vtable slots to inspect (default 64)
     """
-    return json.dumps(_get(f"/api/vtable/{_component(ea)}", max=max_entries), indent=2)
+    return _dumps(_get(f"/api/vtable/{_component(ea)}", max=max_entries))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def create_vtable_struct(ea: str, name: str = "", max_entries: int = 64) -> str:
     """Automatically generate and register a C structure with typed function pointers from a vtable at address.
     
@@ -451,53 +680,53 @@ def create_vtable_struct(ea: str, name: str = "", max_entries: int = 64) -> str:
         name: Optional struct name (defaults to Vtable_<ea>)
         max_entries: Max vtable slots to include (default 64)
     """
-    return json.dumps(_post("/api/vtable/create-struct", {"ea": ea, "name": name or None, "max_entries": max_entries}), indent=2)
+    return _dumps(_post("/api/vtable/create-struct", {"ea": ea, "name": name or None, "max_entries": max_entries}))
 
 # ─── Type System ─────────────────────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_structs() -> str:
     """List all defined structures with sizes."""
-    return json.dumps(_get("/api/structs"), indent=2)
+    return _dumps(_get("/api/structs"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_struct(name: str) -> str:
     """Get structure members with offsets, sizes, and types.
     
     Args:
         name: Structure name
     """
-    return json.dumps(_get(f"/api/struct/{_component(name)}"), indent=2)
+    return _dumps(_get(f"/api/struct/{_component(name)}"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_enums() -> str:
     """List all defined enumerations."""
-    return json.dumps(_get("/api/enums"), indent=2)
+    return _dumps(_get("/api/enums"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_types() -> str:
     """List all local types (structs, unions, enums, typedefs)."""
-    return json.dumps(_get("/api/types"), indent=2)
+    return _dumps(_get("/api/types"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_type(name: str) -> str:
     """Get detailed type information including struct/union members.
     
     Args:
         name: Type name
     """
-    return json.dumps(_get(f"/api/type/{_component(name)}"), indent=2)
+    return _dumps(_get(f"/api/type/{_component(name)}"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def create_type(definition: str) -> str:
     """Create a new type from C declaration.
     
     Args:
         definition: C type definition, e.g. 'struct Player { int health; float pos[3]; };'
     """
-    return json.dumps(_post("/api/type/create", {"definition": definition}))
+    return _dumps(_post("/api/type/create", {"definition": definition}))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_classes(
     filter_pattern: Optional[str] = None,
     toplevel_only: bool = False,
@@ -511,9 +740,9 @@ def list_classes(
         params["toplevel"] = "1"
     if include_hidden:
         params["hidden"] = "1"
-    return json.dumps(_get("/api/classes", **params), indent=2)
+    return _dumps(_get("/api/classes", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_class(
     name: str,
     ea: Optional[str] = None,
@@ -535,25 +764,25 @@ def get_class(
         params["render"] = "0"
     if no_bodies:
         params["no_bodies"] = "1"
-    return json.dumps(_get(f"/api/class/{_component(name)}", **params), indent=2)
+    return _dumps(_get(f"/api/class/{_component(name)}", **params))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_decompiler_timeout() -> str:
     """Get Hex-Rays decompiler timeout in seconds (IDA 9.5+)."""
-    return json.dumps(_get("/api/decompiler/timeout"), indent=2)
+    return _dumps(_get("/api/decompiler/timeout"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def set_decompiler_timeout(seconds: int) -> str:
     """Set Hex-Rays decompiler timeout in seconds (0 = default, IDA 9.5+).
     
     Args:
         seconds: Timeout in seconds
     """
-    return json.dumps(_post("/api/decompiler/timeout", {"seconds": seconds}))
+    return _dumps(_post("/api/decompiler/timeout", {"seconds": seconds}))
 
 # ─── Mutation Tools ──────────────────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def rename_function(ea: str, name: str) -> str:
     """Rename function at address.
     
@@ -561,9 +790,9 @@ def rename_function(ea: str, name: str) -> str:
         ea: Function address as hex string
         name: New function name
     """
-    return json.dumps(_post(f"/api/function/{_component(ea)}/rename", {"name": name}))
+    return _dumps(_post(f"/api/function/{_component(ea)}/rename", {"name": name}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def comment_function(ea: str, comment: str) -> str:
     """Set function comment.
     
@@ -571,9 +800,9 @@ def comment_function(ea: str, comment: str) -> str:
         ea: Function address as hex string
         comment: Comment text
     """
-    return json.dumps(_post(f"/api/function/{_component(ea)}/comment", {"comment": comment}))
+    return _dumps(_post(f"/api/function/{_component(ea)}/comment", {"comment": comment}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def set_inline_comment(ea: str, comment: str) -> str:
     """Set inline comment at specific address.
     
@@ -581,9 +810,9 @@ def set_inline_comment(ea: str, comment: str) -> str:
         ea: Address as hex string
         comment: Comment text
     """
-    return json.dumps(_post(f"/api/address/{_component(ea)}/comment", {"comment": comment}))
+    return _dumps(_post(f"/api/address/{_component(ea)}/comment", {"comment": comment}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def rename_variable(ea: str, old_name: str, new_name: str) -> str:
     """Rename local variable in a decompiled function.
     
@@ -592,9 +821,9 @@ def rename_variable(ea: str, old_name: str, new_name: str) -> str:
         old_name: Current variable name
         new_name: New variable name
     """
-    return json.dumps(_post(f"/api/function/{_component(ea)}/lvar-rename", {"old": old_name, "new": new_name}))
+    return _dumps(_post(f"/api/function/{_component(ea)}/lvar-rename", {"old": old_name, "new": new_name}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def set_variable_type(ea: str, var_name: str, type_str: str) -> str:
     """Change local variable type in decompiled function.
     
@@ -603,9 +832,9 @@ def set_variable_type(ea: str, var_name: str, type_str: str) -> str:
         var_name: Variable name
         type_str: C type string (e.g. 'DWORD *', 'struct Player *')
     """
-    return json.dumps(_post(f"/api/function/{_component(ea)}/lvar-set-type", {"var": var_name, "type": type_str}))
+    return _dumps(_post(f"/api/function/{_component(ea)}/lvar-set-type", {"var": var_name, "type": type_str}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def set_function_type(ea: str, prototype: str) -> str:
     """Set function prototype/signature.
     
@@ -613,18 +842,18 @@ def set_function_type(ea: str, prototype: str) -> str:
         ea: Function address
         prototype: C prototype (e.g. 'int __fastcall(void *this, int count)')
     """
-    return json.dumps(_post(f"/api/function/{_component(ea)}/set-type", {"type": prototype}))
+    return _dumps(_post(f"/api/function/{_component(ea)}/set-type", {"type": prototype}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def create_struct(definition: str) -> str:
     """Create structure from C definition.
     
     Args:
         definition: C struct definition, e.g. 'struct Entity { int id; char name[32]; };'
     """
-    return json.dumps(_post("/api/struct/create", {"definition": definition}))
+    return _dumps(_post("/api/struct/create", {"definition": definition}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def patch_bytes(ea: str, hex_bytes: str) -> str:
     """Patch bytes in the binary. Use hex string with spaces.
     
@@ -632,9 +861,9 @@ def patch_bytes(ea: str, hex_bytes: str) -> str:
         ea: Address to patch
         hex_bytes: Hex bytes, e.g. '90 90 90' for NOPs
     """
-    return json.dumps(_post("/api/patch-bytes", {"ea": ea, "bytes": hex_bytes}))
+    return _dumps(_post("/api/patch-bytes", {"ea": ea, "bytes": hex_bytes}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def batch_mutations(mutations: str, dry_run: bool = False, mode: str = "rollback") -> str:
     """Prevalidate a batch and compensate supported name/comment values on failure.
     Pass a JSON array string of operations.
@@ -647,16 +876,16 @@ def batch_mutations(mutations: str, dry_run: bool = False, mode: str = "rollback
     ops = json.loads(mutations)
     if not isinstance(ops, list):
         raise ValueError("mutations must decode to a JSON array")
-    return json.dumps(_post("/api/batch", {"mutations": ops, "dry_run": dry_run, "mode": mode}), indent=2)
+    return _dumps(_post("/api/batch", {"mutations": ops, "dry_run": dry_run, "mode": mode}))
 
 # ─── Debugger Tools ──────────────────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_get_status() -> str:
     """Get comprehensive debugger state: process state, IP/SP, current thread, module, function, instruction, breakpoint count, and trace configuration."""
-    return json.dumps(_get("/api/dbg/status"), indent=2)
+    return _dumps(_get("/api/dbg/status"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_load_debugger(name: str, remote: bool = False, host: str = "", port: int = 0, password: str = "") -> str:
     """Load an IDA debugger backend (e.g. 'win32', 'linux', 'macos', 'gdb', 'windbg', 'bochs', 'dalvik') and optionally configure a remote debug target.
     
@@ -667,9 +896,9 @@ def dbg_load_debugger(name: str, remote: bool = False, host: str = "", port: int
         port: Remote port number
         password: Optional remote stub password
     """
-    return json.dumps(_post("/api/dbg/load", {"name": name, "remote": remote, "host": host, "port": port, "password": password}), indent=2)
+    return _dumps(_post("/api/dbg/load", {"name": name, "remote": remote, "host": host, "port": port, "password": password}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_start(path: str = "", args: str = "", sdir: str = "") -> str:
     """Start debugging the current binary or specified executable.
     
@@ -678,38 +907,38 @@ def dbg_start(path: str = "", args: str = "", sdir: str = "") -> str:
         args: Command line arguments
         sdir: Optional working directory
     """
-    return json.dumps(_post("/api/dbg/start", {"path": path or None, "args": args, "sdir": sdir or None}), indent=2)
+    return _dumps(_post("/api/dbg/start", {"path": path or None, "args": args, "sdir": sdir or None}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_exit() -> str:
     """Terminate the currently debugged process."""
-    return json.dumps(_post("/api/dbg/exit"), indent=2)
+    return _dumps(_post("/api/dbg/exit"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_list_processes() -> str:
     """List running processes visible to the active debugger backend."""
-    return json.dumps(_get("/api/dbg/processes"), indent=2)
+    return _dumps(_get("/api/dbg/processes"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_attach(pid: int) -> str:
     """Attach debugger to a running process by PID.
     
     Args:
         pid: Process ID to attach to
     """
-    return json.dumps(_post("/api/dbg/attach", {"pid": pid}), indent=2)
+    return _dumps(_post("/api/dbg/attach", {"pid": pid}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_detach() -> str:
     """Detach debugger from the currently attached process."""
-    return json.dumps(_post("/api/dbg/detach"), indent=2)
+    return _dumps(_post("/api/dbg/detach"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_pause() -> str:
     """Pause/suspend the running debugged process."""
-    return json.dumps(_post("/api/dbg/pause"), indent=2)
+    return _dumps(_post("/api/dbg/pause"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_set_breakpoint(
     ea: str,
     hardware: bool = False,
@@ -746,7 +975,7 @@ def dbg_set_breakpoint(
         log_regs: Optional list of register names to log on hit (defaults to all GPRs)
         delete: If True, delete the breakpoint at 'ea' instead of setting it
     """
-    return json.dumps(_post("/api/dbg/breakpoint", {
+    return _dumps(_post("/api/dbg/breakpoint", {
         "ea": ea,
         "hardware": hardware,
         "mode": mode,
@@ -761,9 +990,9 @@ def dbg_set_breakpoint(
         "auto_continue": auto_continue,
         "log_regs": log_regs,
         "delete": delete,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_set_watchpoint(
     ea: str,
     mode: str = "rw",
@@ -792,7 +1021,7 @@ def dbg_set_watchpoint(
         auto_continue: Automatically continue after logging registers on hit
         log_regs: Optional list of register names to capture on hit
     """
-    return json.dumps(_post("/api/dbg/watchpoint", {
+    return _dumps(_post("/api/dbg/watchpoint", {
         "ea": ea,
         "mode": mode,
         "size": size,
@@ -805,23 +1034,23 @@ def dbg_set_watchpoint(
         "action": action,
         "auto_continue": auto_continue,
         "log_regs": log_regs,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_list_breakpoints() -> str:
     """List all breakpoints and watchpoints with conditions, pass counts, hit counts, thread filters, and module+RVA."""
-    return json.dumps(_get("/api/dbg/breakpoints"), indent=2)
+    return _dumps(_get("/api/dbg/breakpoints"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_delete_breakpoint(ea: str) -> str:
     """Delete a breakpoint or watchpoint at address.
     
     Args:
         ea: Breakpoint address (hex '0x...' or 'module.dll+0xRVA')
     """
-    return json.dumps(_post("/api/dbg/del-breakpoint", {"ea": ea}), indent=2)
+    return _dumps(_post("/api/dbg/del-breakpoint", {"ea": ea}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_toggle_breakpoint(ea: str, enable: bool = True) -> str:
     """Enable or disable an existing breakpoint at address.
     
@@ -829,9 +1058,9 @@ def dbg_toggle_breakpoint(ea: str, enable: bool = True) -> str:
         ea: Breakpoint address (hex '0x...' or 'module.dll+0xRVA')
         enable: True to enable, False to disable
     """
-    return json.dumps(_post("/api/dbg/toggle-breakpoint", {"ea": ea, "enable": enable}), indent=2)
+    return _dumps(_post("/api/dbg/toggle-breakpoint", {"ea": ea, "enable": enable}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_update_breakpoint(
     ea: str,
     condition: Optional[str] = None,
@@ -862,7 +1091,7 @@ def dbg_update_breakpoint(
         auto_continue: Auto-continue after logging registers
         log_regs: List of register names to log on hit
     """
-    return json.dumps(_post("/api/dbg/update-breakpoint", {
+    return _dumps(_post("/api/dbg/update-breakpoint", {
         "ea": ea,
         "condition": condition,
         "elang": elang,
@@ -875,9 +1104,9 @@ def dbg_update_breakpoint(
         "action": action,
         "auto_continue": auto_continue,
         "log_regs": log_regs,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_export_breakpoints(save_path: str = "") -> str:
     """Export all current breakpoints and watchpoints (with module+RVA, conditions, and policies) for persistence across runs.
     
@@ -890,9 +1119,9 @@ def dbg_export_breakpoints(save_path: str = "") -> str:
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
         res["saved_to"] = str(out_file)
-    return json.dumps(res, indent=2)
+    return _dumps(res)
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_import_breakpoints(load_path: str = "", breakpoints_json: str = "[]", clear_existing: bool = False) -> str:
     """Restore breakpoints and watchpoints from a saved JSON file or JSON array (resolving module+RVA against current ASLR base).
     
@@ -909,12 +1138,12 @@ def dbg_import_breakpoints(load_path: str = "", breakpoints_json: str = "[]", cl
         bps = json.loads(breakpoints_json) if breakpoints_json else []
     if not isinstance(bps, list):
         raise ValueError("breakpoints must decode to a list")
-    return json.dumps(_post("/api/dbg/breakpoints/import", {
+    return _dumps(_post("/api/dbg/breakpoints/import", {
         "breakpoints": bps,
         "clear_existing": clear_existing,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def capture_evidence(
     ea: str = "",
     include_stack: bool = True,
@@ -957,7 +1186,7 @@ def capture_evidence(
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
         res["saved_to"] = str(out_file)
-    return json.dumps(res, indent=2)
+    return _dumps(res)
 
 def _clamped_req_timeout(raw_timeout: Any, pad: float = 5.0, cap: float = 3600.0) -> float:
     try:
@@ -972,7 +1201,7 @@ def _clamped_req_timeout(raw_timeout: Any, pad: float = 5.0, cap: float = 3600.0
     return max(float(client.timeout), bounded + pad)
 
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_continue(wait: bool = False, timeout: int = 5) -> str:
     """Continue process execution (resume from breakpoint/pause).
     
@@ -981,9 +1210,9 @@ def dbg_continue(wait: bool = False, timeout: int = 5) -> str:
         timeout: Wait timeout in seconds when wait=True
     """
     req_timeout = _clamped_req_timeout(timeout) if wait else None
-    return json.dumps(_post("/api/dbg/continue", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
+    return _dumps(_post("/api/dbg/continue", {"wait": wait, "timeout": timeout}, timeout=req_timeout))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_step_into(wait: bool = False, timeout: int = 5) -> str:
     """Step into the next instruction (follows calls).
     
@@ -992,9 +1221,9 @@ def dbg_step_into(wait: bool = False, timeout: int = 5) -> str:
         timeout: Wait timeout in seconds when wait=True
     """
     req_timeout = _clamped_req_timeout(timeout) if wait else None
-    return json.dumps(_post("/api/dbg/step-into", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
+    return _dumps(_post("/api/dbg/step-into", {"wait": wait, "timeout": timeout}, timeout=req_timeout))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_step_over(wait: bool = False, timeout: int = 5) -> str:
     """Step over the next instruction (skips calls).
     
@@ -1003,9 +1232,9 @@ def dbg_step_over(wait: bool = False, timeout: int = 5) -> str:
         timeout: Wait timeout in seconds when wait=True
     """
     req_timeout = _clamped_req_timeout(timeout) if wait else None
-    return json.dumps(_post("/api/dbg/step-over", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
+    return _dumps(_post("/api/dbg/step-over", {"wait": wait, "timeout": timeout}, timeout=req_timeout))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_step_out(wait: bool = False, timeout: int = 5) -> str:
     """Step execution until the current function returns.
     
@@ -1014,9 +1243,9 @@ def dbg_step_out(wait: bool = False, timeout: int = 5) -> str:
         timeout: Wait timeout in seconds when wait=True
     """
     req_timeout = _clamped_req_timeout(timeout) if wait else None
-    return json.dumps(_post("/api/dbg/step-out", {"wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
+    return _dumps(_post("/api/dbg/step-out", {"wait": wait, "timeout": timeout}, timeout=req_timeout))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_run_to(ea: str, wait: bool = False, timeout: int = 5) -> str:
     """Run execution until reaching the target address.
     
@@ -1026,9 +1255,9 @@ def dbg_run_to(ea: str, wait: bool = False, timeout: int = 5) -> str:
         timeout: Wait timeout in seconds when wait=True
     """
     req_timeout = _clamped_req_timeout(timeout) if wait else None
-    return json.dumps(_post("/api/dbg/run-to", {"ea": ea, "wait": wait, "timeout": timeout}, timeout=req_timeout), indent=2)
+    return _dumps(_post("/api/dbg/run-to", {"ea": ea, "wait": wait, "timeout": timeout}, timeout=req_timeout))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_wait_event(
     timeout: int = 5,
     wfne: Optional[int] = None,
@@ -1054,9 +1283,9 @@ def dbg_wait_event(
     if wfne is not None:
         payload["wfne"] = wfne
     req_timeout = _clamped_req_timeout(timeout)
-    return json.dumps(_post("/api/dbg/wait", payload, timeout=req_timeout), indent=2)
+    return _dumps(_post("/api/dbg/wait", payload, timeout=req_timeout))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_get_registers(tid: Optional[int] = None, include_all: bool = False) -> str:
     """Read CPU registers with pointer/symbol telescoping (debugger must be active).
     
@@ -1069,9 +1298,9 @@ def dbg_get_registers(tid: Optional[int] = None, include_all: bool = False) -> s
         params["tid"] = str(tid)
     if include_all:
         params["all"] = "1"
-    return json.dumps(_get("/api/dbg/regs", **params), indent=2)
+    return _dumps(_get("/api/dbg/regs", **params))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_set_register(reg: str, value: str, tid: Optional[int] = None) -> str:
     """Modify a CPU register value in the active debug session.
     
@@ -1080,9 +1309,9 @@ def dbg_set_register(reg: str, value: str, tid: Optional[int] = None) -> str:
         value: New value as hex string (e.g. '0x1') or integer string
         tid: Optional thread ID
     """
-    return json.dumps(_post("/api/dbg/set-reg", {"reg": reg, "value": value, "tid": tid}), indent=2)
+    return _dumps(_post("/api/dbg/set-reg", {"reg": reg, "value": value, "tid": tid}))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_read_memory(ea: str, size: int) -> str:
     """Read process memory at runtime with hex, ASCII, and pointer annotations (debugger must be active).
     
@@ -1090,9 +1319,9 @@ def dbg_read_memory(ea: str, size: int) -> str:
         ea: Memory address
         size: Number of bytes to read
     """
-    return json.dumps(_get(f"/api/dbg/memory/{_component(ea)}/{size}"), indent=2)
+    return _dumps(_get(f"/api/dbg/memory/{_component(ea)}/{size}"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_write_memory(ea: str, hex_bytes: str) -> str:
     """Write bytes into live debugged process memory.
     
@@ -1100,19 +1329,19 @@ def dbg_write_memory(ea: str, hex_bytes: str) -> str:
         ea: Target memory address
         hex_bytes: Hex byte string (e.g. '90 90' or '9090')
     """
-    return json.dumps(_post("/api/dbg/write-memory", {"ea": ea, "bytes": hex_bytes}), indent=2)
+    return _dumps(_post("/api/dbg/write-memory", {"ea": ea, "bytes": hex_bytes}))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_get_memory_map() -> str:
     """Get the live virtual memory map of the debugged process with permissions (RWX)."""
-    return json.dumps(_get("/api/dbg/memory-map"), indent=2)
+    return _dumps(_get("/api/dbg/memory-map"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_refresh_memory() -> str:
     """Force IDA to refresh debugger memory layout and segmentation from the live process."""
-    return json.dumps(_post("/api/dbg/refresh-memory"), indent=2)
+    return _dumps(_post("/api/dbg/refresh-memory"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_search_memory(
     pattern: str,
     start: Optional[str] = None,
@@ -1127,24 +1356,24 @@ def dbg_search_memory(
         end: Optional end address
         max_results: Maximum matches to return (default 100)
     """
-    return json.dumps(_post("/api/dbg/search-memory", {
+    return _dumps(_post("/api/dbg/search-memory", {
         "pattern": pattern,
         "start": start,
         "end": end,
         "max_results": max_results,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_list_modules() -> str:
     """List loaded modules/DLLs/shared libraries in the debugged process."""
-    return json.dumps(_get("/api/dbg/modules"), indent=2)
+    return _dumps(_get("/api/dbg/modules"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_list_threads() -> str:
     """List all threads in the debugged process and identify the active thread."""
-    return json.dumps(_get("/api/dbg/threads"), indent=2)
+    return _dumps(_get("/api/dbg/threads"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_thread_action(tid: int, action: str = "select") -> str:
     """Select, suspend, or resume a thread in the debugged process.
     
@@ -1152,14 +1381,14 @@ def dbg_thread_action(tid: int, action: str = "select") -> str:
         tid: Thread ID
         action: One of 'select', 'suspend', 'resume'
     """
-    return json.dumps(_post("/api/dbg/thread-action", {"tid": tid, "action": action}), indent=2)
+    return _dumps(_post("/api/dbg/thread-action", {"tid": tid, "action": action}))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_get_stack() -> str:
     """Get call stack trace with module/function symbol resolution (debugger must be active)."""
-    return json.dumps(_get("/api/dbg/stack"), indent=2)
+    return _dumps(_get("/api/dbg/stack"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_configure_trace(
     insn: Optional[bool] = None,
     func: Optional[bool] = None,
@@ -1176,15 +1405,15 @@ def dbg_configure_trace(
         step: Enable/disable step tracing
         buf_size: Trace buffer size
     """
-    return json.dumps(_post("/api/dbg/trace/configure", {
+    return _dumps(_post("/api/dbg/trace/configure", {
         "insn": insn,
         "func": func,
         "bblk": bblk,
         "step": step,
         "buf_size": buf_size,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_get_trace(count: int = 50, offset: int = 0) -> str:
     """Read recorded trace events (instruction/function/basic-block trace).
     
@@ -1192,19 +1421,19 @@ def dbg_get_trace(count: int = 50, offset: int = 0) -> str:
         count: Max trace records to return (default 50, max 500)
         offset: Offset from newest trace event (default 0)
     """
-    return json.dumps(_get("/api/dbg/trace", count=count, offset=offset), indent=2)
+    return _dumps(_get("/api/dbg/trace", count=count, offset=offset))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_clear_trace() -> str:
     """Clear the debugger's recorded trace buffer."""
-    return json.dumps(_post("/api/dbg/trace/clear"), indent=2)
+    return _dumps(_post("/api/dbg/trace/clear"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_list_exceptions() -> str:
     """List debugger exception handling rules (signals/SEH codes, break/pass flags)."""
-    return json.dumps(_get("/api/dbg/exceptions"), indent=2)
+    return _dumps(_get("/api/dbg/exceptions"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_configure_exception(
     code: str,
     break_on: Optional[bool] = None,
@@ -1221,38 +1450,38 @@ def dbg_configure_exception(
         msg: Log exception to IDA output window
         save: Persist updated exception table to IDB
     """
-    return json.dumps(_post("/api/dbg/exceptions", {
+    return _dumps(_post("/api/dbg/exceptions", {
         "code": code,
         "break": break_on,
         "handle": handle,
         "msg": msg,
         "save": save,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_get_events(limit: int = 50) -> str:
     """Get buffered debugger hook events (breakpoints hit, exceptions, thread/library load/unload).
     
     Args:
         limit: Max events to return (default 50)
     """
-    return json.dumps(_get("/api/dbg/events", limit=limit), indent=2)
+    return _dumps(_get("/api/dbg/events", limit=limit))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': True})
 def dbg_clear_events() -> str:
     """Clear the buffered debugger hook event log."""
-    return json.dumps(_post("/api/dbg/events/clear"), indent=2)
+    return _dumps(_post("/api/dbg/events/clear"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_send_command(cmd: str) -> str:
     """Send a raw command to the underlying debugger backend (WinDbg, GDB, Bochs, etc.). Requires IDA_BRIDGE_ALLOW_EXEC=1.
     
     Args:
         cmd: Debugger CLI command (e.g. '!peb', 'info proc mappings')
     """
-    return json.dumps(_post("/api/dbg/cmd", {"cmd": cmd}), indent=2)
+    return _dumps(_post("/api/dbg/cmd", {"cmd": cmd}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def dbg_appcall(ea: str, proto: str = "", args_json: str = "[]", tid: Optional[int] = None) -> str:
     """Execute a function inside the suspended debugged process using IDA Appcall. Requires IDA_BRIDGE_ALLOW_EXEC=1.
     
@@ -1265,16 +1494,16 @@ def dbg_appcall(ea: str, proto: str = "", args_json: str = "[]", tid: Optional[i
     parsed_args = json.loads(args_json) if args_json else []
     if not isinstance(parsed_args, list):
         raise ValueError("args_json must decode to a JSON array")
-    return json.dumps(_post("/api/dbg/appcall", {
+    return _dumps(_post("/api/dbg/appcall", {
         "ea": ea,
         "proto": proto,
         "args": parsed_args,
         "tid": tid,
-    }), indent=2)
+    }))
 
 # ─── Utility Tools ───────────────────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def execute_idapython(script: str) -> str:
     """Execute IDAPython with full SDK access when the server explicitly enables it.
     Use the global 'result' dict to return structured data.
@@ -1282,69 +1511,69 @@ def execute_idapython(script: str) -> str:
     Args:
         script: Python code to execute in IDA's environment
     """
-    return json.dumps(_post("/api/exec", {"script": script}), indent=2)
+    return _dumps(_post("/api/exec", {"script": script}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def undo() -> str:
     """Undo the last action in IDA."""
-    return json.dumps(_post("/api/undo"))
+    return _dumps(_post("/api/undo"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def redo() -> str:
     """Redo the last undone action."""
-    return json.dumps(_post("/api/redo"))
+    return _dumps(_post("/api/redo"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def navigate_to(ea: str) -> str:
     """Move IDA's cursor to the specified address.
     
     Args:
         ea: Address to navigate to
     """
-    return json.dumps(_post("/api/navigate", {"ea": ea}))
+    return _dumps(_post("/api/navigate", {"ea": ea}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def save_database() -> str:
     """Save the current IDA database (.idb/.i64)."""
-    return json.dumps(_post("/api/save"))
+    return _dumps(_post("/api/save"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_ida_instances() -> str:
     """List all running IDA Pro bridge instances (ports, PIDs, binary names, IDB paths) registered on this machine."""
-    return json.dumps(client.list_instances(), indent=2)
+    return _dumps(client.list_instances())
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def select_ida_instance(target: str) -> str:
     """Switch the active IDA Pro bridge connection to another running IDA instance by binary name (e.g. 'networksystem.dll', 'tier0.dll'), port ('13371'), or PID.
     
     Args:
         target: Binary name substring, port number, or PID of the IDA instance to select
     """
-    return json.dumps(_checked(client.select_instance(target)), indent=2)
+    return _dumps(_checked(client.select_instance(target)))
 
 # ─── Extended Type, Structure & Enum Tools ───────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_enum(name: str) -> str:
     """Get detailed enumeration members and constant values by enum name."""
-    return json.dumps(_get(f"/api/enum/{_component(name)}"), indent=2)
+    return _dumps(_get(f"/api/enum/{_component(name)}"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def create_enum(name: str, width: int = 4) -> str:
     """Create a new enumeration in the IDA database (width: 1, 2, 4, or 8 bytes)."""
-    return json.dumps(_post("/api/enum/create", {"name": name, "width": width}), indent=2)
+    return _dumps(_post("/api/enum/create", {"name": name, "width": width}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def add_enum_member(enum_name: str, member: str, value: int = 0) -> str:
     """Add a named constant member to an existing enumeration."""
-    return json.dumps(_post("/api/enum/add-member", {"enum": enum_name, "member": member, "value": value}), indent=2)
+    return _dumps(_post("/api/enum/add-member", {"enum": enum_name, "member": member, "value": value}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def delete_enum(name: str) -> str:
     """Delete an enumeration from the IDA database."""
-    return json.dumps(_post("/api/delete-enum", {"name": name}), indent=2)
+    return _dumps(_post("/api/delete-enum", {"name": name}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def add_struct_member(
     struct_name: str,
     member: str,
@@ -1356,133 +1585,133 @@ def add_struct_member(
     payload = {"struct": struct_name, "member": member, "offset": offset, "size": size}
     if type_str is not None:
         payload["type"] = type_str
-    return json.dumps(_post("/api/struct/add-member", payload), indent=2)
+    return _dumps(_post("/api/struct/add-member", payload))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def delete_struct(name: str) -> str:
     """Delete a structure or union by name."""
-    return json.dumps(_post("/api/delete-struct", {"name": name}), indent=2)
+    return _dumps(_post("/api/delete-struct", {"name": name}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def apply_struct(ea: str, struct_name: str) -> str:
     """Apply a structure layout at a data address in the binary."""
-    return json.dumps(_post("/api/apply-struct", {"ea": ea, "struct": struct_name}), indent=2)
+    return _dumps(_post("/api/apply-struct", {"ea": ea, "struct": struct_name}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def delete_type(name: str) -> str:
     """Delete a local type from IDA's type library."""
-    return json.dumps(_post("/api/type/delete", {"name": name}), indent=2)
+    return _dumps(_post("/api/type/delete", {"name": name}))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_type_libraries() -> str:
     """List loaded IDA type libraries (.til)."""
-    return json.dumps(_get("/api/type-libraries"), indent=2)
+    return _dumps(_get("/api/type-libraries"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def load_type_library(name: str) -> str:
     """Load an IDA type library (.til) by name (e.g. 'mssdk64_win10', 'gnulnx_x64')."""
-    return json.dumps(_post("/api/type-library/load", {"name": name}), indent=2)
+    return _dumps(_post("/api/type-library/load", {"name": name}))
 
 # ─── Code, Data, Function & Analysis Control Tools ───────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def make_function(ea: str) -> str:
     """Define a function starting at the given address."""
-    return json.dumps(_post("/api/make-func", {"ea": ea}), indent=2)
+    return _dumps(_post("/api/make-func", {"ea": ea}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def delete_function(ea: str) -> str:
     """Delete the function definition at the given address."""
-    return json.dumps(_post("/api/delete-func", {"ea": ea}), indent=2)
+    return _dumps(_post("/api/delete-func", {"ea": ea}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def make_code(ea: str, size: int = 0) -> str:
     """Convert raw bytes at address into disassembled instructions."""
-    return json.dumps(_post("/api/make-code", {"ea": ea, "size": size}), indent=2)
+    return _dumps(_post("/api/make-code", {"ea": ea, "size": size}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def make_data(ea: str, size: int = 4) -> str:
     """Convert bytes at address into typed data items (1, 2, 4, or 8 bytes)."""
-    return json.dumps(_post("/api/make-data", {"ea": ea, "size": size}), indent=2)
+    return _dumps(_post("/api/make-data", {"ea": ea, "size": size}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def undefine(ea: str, size: int = 1) -> str:
     """Undefine code or data items across an address range."""
-    return json.dumps(_post("/api/undefine", {"ea": ea, "size": size}), indent=2)
+    return _dumps(_post("/api/undefine", {"ea": ea, "size": size}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def set_name(ea: str, name: str) -> str:
     """Set or clear a symbol/label name at any code or data address."""
-    return json.dumps(_post("/api/set-name", {"ea": ea, "name": name}), indent=2)
+    return _dumps(_post("/api/set-name", {"ea": ea, "name": name}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def reanalyze(start_ea: str, end_ea: str) -> str:
     """Trigger IDA auto-analysis across `[start_ea, end_ea)` and wait for completion."""
-    return json.dumps(_post("/api/reanalyze", {"start": start_ea, "end": end_ea}), indent=2)
+    return _dumps(_post("/api/reanalyze", {"start": start_ea, "end": end_ea}))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def wait_for_analysis() -> str:
     """Wait until IDA's background auto-analyzer queue becomes idle."""
-    return json.dumps(_get("/api/wait-analysis"), indent=2)
+    return _dumps(_get("/api/wait-analysis"))
 
 # ─── Deep Inspection, Metadata, Bookmarks, UI & Segment Tools ────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_global_vars() -> str:
     """List global data variables in non-executable segments."""
-    return json.dumps(_get("/api/global-vars"), indent=2)
+    return _dumps(_get("/api/global-vars"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_stack_vars(ea: str) -> str:
     """Get stack frame variables, offsets, sizes, and types for a function."""
-    return json.dumps(_get(f"/api/function/{_component(ea)}/stack-vars"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/stack-vars"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_switch_info(ea: str) -> str:
     """Inspect switch/jump-table cases and target addresses at an indirect jump instruction."""
-    return json.dumps(_get(f"/api/function/{_component(ea)}/switch"), indent=2)
+    return _dumps(_get(f"/api/function/{_component(ea)}/switch"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_instruction(ea: str) -> str:
     """Decode a single machine instruction with mnemonic, size, and structured operands."""
-    return json.dumps(_get(f"/api/insn/{_component(ea)}"), indent=2)
+    return _dumps(_get(f"/api/insn/{_component(ea)}"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_patches() -> str:
     """List all patched bytes in the current IDA database."""
-    return json.dumps(_get("/api/patches"), indent=2)
+    return _dumps(_get("/api/patches"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_function_gaps() -> str:
     """Find unanalyzed or non-function gaps between defined functions."""
-    return json.dumps(_get("/api/gaps"), indent=2)
+    return _dumps(_get("/api/gaps"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def list_bookmarks() -> str:
     """List all marked positions (bookmarks) in the IDA database."""
-    return json.dumps(_get("/api/bookmarks"), indent=2)
+    return _dumps(_get("/api/bookmarks"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': False, 'openWorldHint': False})
 def add_bookmark(ea: str, description: str = "", slot: int = -1) -> str:
     """Add a bookmark at the given address (auto-selecting a free slot when slot=-1)."""
-    return json.dumps(_post("/api/add-bookmark", {"ea": ea, "description": description, "slot": slot}), indent=2)
+    return _dumps(_post("/api/add-bookmark", {"ea": ea, "description": description, "slot": slot}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def delete_bookmark(slot: int) -> str:
     """Delete an IDA bookmark by slot index."""
-    return json.dumps(_post("/api/delete-bookmark", {"slot": slot}), indent=2)
+    return _dumps(_post("/api/delete-bookmark", {"slot": slot}))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_cursor() -> str:
     """Get the current IDA GUI cursor address (`here()`)."""
-    return json.dumps(_get("/api/cursor"), indent=2)
+    return _dumps(_get("/api/cursor"))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_selection() -> str:
     """Get the currently selected address range in the IDA GUI."""
-    return json.dumps(_get("/api/selection"), indent=2)
+    return _dumps(_get("/api/selection"))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def create_segment(
     start_ea: str,
     end_ea: str,
@@ -1491,20 +1720,20 @@ def create_segment(
     bitness: int = 2,
 ) -> str:
     """Create a new memory segment (`bitness`: 0=16-bit, 1=32-bit, 2=64-bit)."""
-    return json.dumps(_post("/api/segment/create", {
+    return _dumps(_post("/api/segment/create", {
         "start": start_ea,
         "end": end_ea,
         "name": name,
         "class": seg_class,
         "bitness": bitness,
-    }), indent=2)
+    }))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def delete_segment(ea: str) -> str:
     """Delete the memory segment containing `ea`."""
-    return json.dumps(_post("/api/segment/delete", {"ea": ea}), indent=2)
+    return _dumps(_post("/api/segment/delete", {"ea": ea}))
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': True, 'openWorldHint': False})
 def set_segment_attrs(
     ea: str,
     name: Optional[str] = None,
@@ -1519,12 +1748,12 @@ def set_segment_attrs(
         payload["class"] = seg_class
     if perm is not None:
         payload["perm"] = perm
-    return json.dumps(_post("/api/segment/set-attrs", payload), indent=2)
+    return _dumps(_post("/api/segment/set-attrs", payload))
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def analyze_function_context(ea: str) -> str:
     """Fetch complete combined analysis context for a function in one call (pseudocode, local vars, callers, callees, strings, xrefs, basic blocks)."""
-    return json.dumps(_get("/api/macro/analyze_context", ea=ea), indent=2)
+    return _dumps(_get("/api/macro/analyze_context", ea=ea))
 
 # ─── v7.0.0: Managed Headless Sessions ───────────────────────────────────────
 
@@ -1532,13 +1761,13 @@ def _headless_call(function, *args, **kwargs) -> dict:
     try:
         result = function(*args, **kwargs)
     except _headless.HeadlessError as exc:
-        raise ToolError(json.dumps({"success": False, "error": str(exc)}, ensure_ascii=False))
+        raise ToolError(_dumps({"success": False, "error": str(exc)}))
     if not result.get("success"):
-        raise ToolError(json.dumps(result, ensure_ascii=False))
+        raise ToolError(_dumps(result))
     return result
 
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
 def open_headless_session(
     binary_path: str,
     mode: str = "prefer_headless",
@@ -1566,10 +1795,10 @@ def open_headless_session(
         selected = client.select_instance(str(port))
         result["selected"] = bool(selected.get("success"))
         result["active_url"] = client.base_url
-    return json.dumps(result, indent=2)
+    return _dumps(result)
 
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
 def close_headless_session(target: str, save: bool = True, force: bool = False) -> str:
     """Close a managed session started by open_headless_session (refuses interactive IDA windows).
 
@@ -1589,11 +1818,11 @@ def close_headless_session(target: str, save: bool = True, force: bool = False) 
             result["reselected"] = client.select_instance(str(remaining[0].get("port"))).get("active_url")
         else:
             result["active_connection_closed"] = True
-    return json.dumps(result, indent=2)
+    return _dumps(result)
 
 # ─── v7.0.0: Surgical Reverse-Engineering Primitives ─────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def get_struct_field_xrefs(struct_name: str, field_name: str, limit: int = 200, offset: int = 0) -> str:
     """List every code/data reference to one struct or union member (IDA 9.x member tid xrefs).
 
@@ -1603,11 +1832,11 @@ def get_struct_field_xrefs(struct_name: str, field_name: str, limit: int = 200, 
         limit: Max xrefs per page (1..1000, default 200)
         offset: Pagination start index
     """
-    return json.dumps(_get("/api/struct-field-xrefs", struct=struct_name, field=field_name,
-                           limit=limit, offset=offset), indent=2)
+    return _dumps(_get("/api/struct-field-xrefs", struct=struct_name, field=field_name,
+                           limit=limit, offset=offset))
 
 
-@mcp.tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': False})
 def patch_asm(ea: str, assembly: str, nop_pad: bool = False, dry_run: bool = False) -> str:
     """Assemble instructions at an address and patch them in (IDA assembler, optional keystone-engine fallback).
 
@@ -1621,11 +1850,11 @@ def patch_asm(ea: str, assembly: str, nop_pad: bool = False, dry_run: bool = Fal
         nop_pad: Pad up to the end of the last overwritten instruction with NOPs
         dry_run: Assemble and validate only; do not modify the database
     """
-    return json.dumps(_post("/api/patch-asm", {"ea": ea, "assembly": assembly, "nop_pad": nop_pad,
-                                                "dry_run": dry_run}), indent=2)
+    return _dumps(_post("/api/patch-asm", {"ea": ea, "assembly": assembly, "nop_pad": nop_pad,
+                                                "dry_run": dry_run}))
 
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def search_instructions(
     pattern: str,
     start_ea: Optional[str] = None,
@@ -1658,10 +1887,10 @@ def search_instructions(
     if end_ea:
         params["end"] = end_ea
     timeout = _clamped_req_timeout(time_budget_sec, pad=15.0, cap=60.0)
-    return json.dumps(_checked(client.call_api("GET", "/api/search-insn", params, timeout=timeout)), indent=2)
+    return _dumps(_checked(client.call_api("GET", "/api/search-insn", params, timeout=timeout)))
 
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def int_convert(values: Union[int, float, str, List[Union[int, float, str]]], size: int = 0) -> str:
     """Exact number/byte conversions computed locally (no IDA call): never do bit math or endianness by hand.
 
@@ -1674,13 +1903,13 @@ def int_convert(values: Union[int, float, str, List[Union[int, float, str]]], si
         size: Force width in bytes (1, 2, 4, 8, 16); 0 picks the smallest width that fits
     """
     try:
-        return json.dumps(convert_values(values, size), indent=2)
+        return _dumps(convert_values(values, size))
     except ValueError as exc:
-        raise ToolError(json.dumps({"success": False, "error": str(exc)}))
+        raise ToolError(_dumps({"success": False, "error": str(exc)}))
 
 # ─── v7.0.0: Batch-First Reads ───────────────────────────────────────────────
 
-@mcp.tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
+@_register_tool(annotations={'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': False})
 def batch_query(operations_json: Union[str, List[dict]], max_response_bytes: int = 262144) -> str:
     """Run up to 64 read operations in one round trip and get [{index, op, ea, ok, data, error}].
 
@@ -1697,14 +1926,140 @@ def batch_query(operations_json: Union[str, List[dict]], max_response_bytes: int
     if not isinstance(operations, list):
         raise ValueError("operations_json must decode to a JSON array")
     timeout = max(client.timeout, 300.0)
-    return json.dumps(_post("/api/batch-query", {"operations": operations,
-                                                 "max_response_bytes": max_response_bytes}, timeout=timeout), indent=2)
+    return _dumps(_post("/api/batch-query", {"operations": operations,
+                                                 "max_response_bytes": max_response_bytes}, timeout=timeout))
 
-# ─── Entry Point ─────────────────────────────────────────────────────────────
+# ─── Server Factory, Modes & Entry Point ─────────────────────────────────────
 
 
-def main() -> None:
-    mcp.run()
+def _resolve_enabled_tools(
+    mode: str,
+    toolsets: Optional[Union[str, Sequence[str]]] = None,
+) -> set[str]:
+    all_names = {fn.__name__ for fn, _ in _REGISTERED_TOOLS}
+    enabled = set(all_names)
+    if mode == "static":
+        enabled -= set(TOOLSETS["debugger"])
+    if toolsets is not None:
+        if isinstance(toolsets, str):
+            tokens = [part.strip().lower() for part in toolsets.split(",") if part.strip()]
+        else:
+            tokens = [str(part).strip().lower() for part in toolsets if str(part).strip()]
+        if tokens:
+            selected: set[str] = set()
+            valid = ("all", "static", *TOOLSETS.keys())
+            for item in tokens:
+                if item == "all":
+                    selected |= all_names
+                elif item == "static":
+                    selected |= (all_names - set(TOOLSETS["debugger"]))
+                elif item in TOOLSETS:
+                    selected |= set(TOOLSETS[item])
+                else:
+                    raise ValueError(f"Unknown toolset '{item}'. Choose from: {', '.join(valid)}")
+            enabled &= selected
+    return enabled
+
+
+def create_mcp_server(
+    mode: Optional[str] = None,
+    toolsets: Optional[Union[str, Sequence[str]]] = None,
+) -> FastMCP:
+    """Create a configured FastMCP server instance ('full' | 'static' | 'compact')."""
+    eff_mode = (mode or "full").strip().lower()
+    if eff_mode not in MCP_MODES:
+        raise ValueError(f"Invalid MCP mode '{eff_mode}'. Choose one of: {', '.join(MCP_MODES)}")
+    enabled = _resolve_enabled_tools(eff_mode, toolsets)
+    all_names = {fn.__name__ for fn, _ in _REGISTERED_TOOLS}
+
+    srv = FastMCP("ph4ntom IDA Bridge", version=__version__)
+    srv.resource("ida://info")(binary_info)
+    srv.resource("ida://schema")(api_schema)
+    for fn, annotations in _REGISTERED_TOOLS:
+        srv.tool(annotations=annotations)(fn)
+
+    disabled = all_names - enabled
+    if disabled:
+        srv.add_transform(Visibility(False, names=disabled))
+    if eff_mode == "compact":
+        pinned = [name for name in COMPACT_ALWAYS_VISIBLE if name in enabled]
+        srv.add_transform(_AnnotatedBM25SearchTransform(max_results=8, always_visible=pinned))
+    return srv
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ph4ntom-mcp",
+        description="ph4ntom IDA Bridge MCP server (full: 138 tools, static: 95 non-debug tools, compact: 16 pinned + BM25 search)",
+    )
+    parser.add_argument("--version", action="version", version=f"ph4ntom-mcp {__version__}")
+    parser.add_argument(
+        "--mode",
+        choices=MCP_MODES,
+        default=None,
+        help="Tool exposure profile (overrides IDA_BRIDGE_MCP_MODE; bare default: full)",
+    )
+    parser.add_argument(
+        "--no-debug",
+        action="store_true",
+        help="Exclude the 43 debugger tools (equivalent to --mode static, or --toolsets static in compact mode)",
+    )
+    parser.add_argument(
+        "--toolsets",
+        default=None,
+        help="Comma-separated toolsets to expose (all, static, sessions, navigation, code, decompiler, types, curation, debugger)",
+    )
+    parser.add_argument(
+        "--pretty-json",
+        action="store_true",
+        help="Format MCP tool responses with indent=2 (equivalent to IDA_BRIDGE_PRETTY_JSON=1)",
+    )
+    return parser
+
+
+def _resolve_runtime_options(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    args = _build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    env_mode = os.environ.get("IDA_BRIDGE_MCP_MODE", "").strip().lower()
+    if args.mode is not None:
+        mode = args.mode
+    elif args.no_debug:
+        mode = "static"
+    elif env_mode:
+        mode = env_mode
+    else:
+        mode = "full"
+
+    if mode not in MCP_MODES:
+        raise ValueError(f"Invalid MCP mode '{mode}'. Choose one of: {', '.join(MCP_MODES)}")
+
+    env_toolsets = os.environ.get("IDA_BRIDGE_MCP_TOOLSETS", "").strip() or None
+    toolsets = args.toolsets if args.toolsets is not None else env_toolsets
+    if args.no_debug and mode != "static" and toolsets is None:
+        toolsets = "static"
+
+    return {
+        "mode": mode,
+        "toolsets": toolsets,
+        "pretty_json": bool(args.pretty_json) or _pretty_json_enabled(),
+    }
+
+
+# Default bare instance exposes the full 138-tool catalog unless IDA_BRIDGE_MCP_MODE / IDA_BRIDGE_MCP_TOOLSETS is set.
+mcp = create_mcp_server(
+    mode=os.environ.get("IDA_BRIDGE_MCP_MODE", "").strip() or "full",
+    toolsets=os.environ.get("IDA_BRIDGE_MCP_TOOLSETS", "").strip() or None,
+)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    opts = _resolve_runtime_options(argv)
+    if opts["pretty_json"]:
+        os.environ["IDA_BRIDGE_PRETTY_JSON"] = "1"
+    if opts["mode"] == "full" and opts["toolsets"] is None:
+        mcp.run()
+        return
+    server = create_mcp_server(mode=opts["mode"], toolsets=opts["toolsets"])
+    server.run()
 
 
 if __name__ == "__main__":

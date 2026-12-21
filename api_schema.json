@@ -1,7 +1,7 @@
 {
   "meta": {
     "name": "ph4ntom IDA Bridge",
-    "version": "7.0.0",
+    "version": "7.1.0",
     "base_url": "http://127.0.0.1:13370",
     "description": "IDA Pro 9.5+ analysis, decompilation, class modeling, assembler patching, instruction search, batch reads, managed headless sessions, and dynamic debugging operations exposed via REST. Addresses accept hex strings, symbols, module+RVA expressions, or nonnegative JSON integers. Responses are JSON except the SSE event stream."
   },

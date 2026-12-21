@@ -1,6 +1,6 @@
 {
   "name": "ph4ntom IDA Bridge",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "description": "AI agent interface to IDA Pro 9.5+ reverse engineering and dynamic debugging environment",
   "bridge_url": "http://127.0.0.1:13370",
   "auth": {

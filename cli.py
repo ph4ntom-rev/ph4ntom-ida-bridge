@@ -19,7 +19,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from core.client import BridgeClient
 
-__version__ = "7.0.0"
+__version__ = "7.1.0"
 PROJECT_ROOT = Path(__file__).resolve().parent
 PLUGIN_SOURCE = PROJECT_ROOT / "ida_plugin" / "ph4ntom_ida_bridge.py"
 SCHEMA_SOURCE = next(
@@ -465,7 +465,12 @@ def build_parser() -> argparse.ArgumentParser:
     headless_close.add_argument("--force", action="store_true", help="Terminate the process if it does not exit")
 
     mcp_config = sub.add_parser("mcp-config", help="Generate or install the MCP server entry for a client")
-    mcp_config.add_argument("--client", required=True, choices=("claude", "cursor", "windsurf", "codex", "antigravity"))
+    mcp_config.add_argument("--client", required=True,
+                            choices=("claude", "cursor", "windsurf", "cline", "codex", "antigravity"))
+    mcp_config.add_argument("--mode", default="compact", choices=("compact", "static", "full"),
+                            help="MCP tool exposure profile (default: compact)")
+    mcp_config.add_argument("--toolsets", default=None,
+                            help="Optional comma-separated toolset filter (e.g. sessions,navigation,decompiler,types)")
     mcp_config.add_argument("--install", action="store_true", help="Merge the entry into the client's config file")
     mcp_config.add_argument("--config", default=None, help="Explicit config file path override")
     mcp_config.add_argument("--name", default="ida-bridge", help="Server key in the config (default: ida-bridge)")
@@ -620,7 +625,7 @@ def _offline_command(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
         from core.mcp_config import configure
 
         return configure(args.client, install=args.install, config_path=args.config, name=args.name,
-                         python=args.python)
+                         python=args.python, mode=args.mode, toolsets=args.toolsets)
     if args.command == "int-convert":
         from core.int_convert import convert_values
 

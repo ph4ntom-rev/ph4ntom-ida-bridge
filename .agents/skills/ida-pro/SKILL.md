@@ -12,7 +12,9 @@ description: >-
 
 Evidence-driven binary, firmware, and live-debugger analysis in **IDA Pro 9.0–9.5**. Always prefer structured MCP/CLI primitives over raw `execute_idapython` (disabled by default), lock the target IDA instance before writes, and treat database mutations as non-transactional.
 
-**COMPANION SKILL:** Use `ida-bridge` for bridge connectivity, CLI flags, headless sessions, and the full 138-tool MCP catalog (ph4ntom IDA Bridge v7.0.0).
+**COMPANION SKILL:** Use `ida-bridge` for bridge connectivity, CLI flags, headless sessions, MCP context profiles (`compact` / `static` / `full`), and the full 138-tool MCP catalog (ph4ntom IDA Bridge v7.1.0).
+
+> **Note (`compact` MCP mode):** When connected via `--mode compact` (default in `mcp-config`), 16 core triage/curation tools are directly visible and the remaining 122 tools (`get_microcode`, `get_ctree`, `read_vtable`, `search_instructions`, `int_convert`, `dbg_*`, etc.) are 1-step accessible via `search_tools(query=...)` -> `call_tool(name=..., arguments={...})`.
 
 ## Operational Workflow
 
